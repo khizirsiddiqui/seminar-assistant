@@ -49,6 +49,8 @@ Pause/resume:
 | `app/` | All application code (FastAPI app, LLM client, storage, parsers). |
 | `app/prompts/` | Markdown prompt templates consumed by `app/llm.py`. |
 | `templates/` | Jinja2 server-rendered UI (extends `base.html`). |
+| `README.md` | Minimal project front page; links into `docs/`. |
+| `docs/` | User documentation (`docs/index.md` is the entry page) plus `docs/images/` screenshots. |
 | `tests/` | pytest suite, one module per feature area; `tests/fixtures/sample.pdf` is a binary fixture. |
 | `data/sessions/` | Runtime JSON storage (gitignored; created per session as 12-hex dirs). |
 
@@ -125,7 +127,7 @@ Required env vars (see `.env.example`; loaded by `app/config.py` from `.env`):
 - **Package manager**: plain `requirements.txt` (unpinned) + virtualenv; no Poetry/Pipenv. There is no `pyproject.toml` or `setup.py`.
 - **Web framework**: FastAPI + Uvicorn; run with `uvicorn app.main:app`.
 - **Lint/format**: none configured (no ruff/black/mypy/pre-commit). Match existing style (PEP 8-ish, 4-space indent, type hints on signatures).
-- **No README, docs dir, scripts dir, Makefile, or CI config** currently exists; templates + `app/` are the source of truth for backend/frontend contracts.
+- **Docs**: `README.md` is a minimal front page; user documentation lives in `docs/` (see `docs/index.md`). `docs/` is excluded from the Docker image via `.dockerignore`. No scripts dir or Makefile exists; templates + `app/` are the source of truth for backend/frontend contracts.
 - **No coverage tooling** is configured; coverage is not an enforced gate.
 
 ## Testing & QA

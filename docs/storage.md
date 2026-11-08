@@ -1,0 +1,33 @@
+# Storage
+
+All data is stored as JSON files under `data/sessions/<sid>/` — there is no database. Each session gets a 12-hex directory (the first 12 characters of a UUID4 hex string). `data/` is gitignored.
+
+## Per-session files
+
+| File | Contents |
+|---|---|
+| `meta.json` | `id`, `created_at` (UTC ISO-8601), `venue`, `start_time`, `end_time`, `source_filename`, `course_title`. |
+| `raw.txt` | The original uploaded/pasted schedule text. |
+| `parsed.json` | Rows returned by the LLM: `date`, `presenter`, `title`, and optional paper URL. |
+| `selected.json` | The subset of rows the user selected for the calendar. Its presence marks the session as "generated". |
+| `calendar.ics` | The generated ICS document. |
+
+## Preparation files
+
+Inside `preparation/`:
+
+| Path | Contents |
+|---|---|
+| `<row>.state.json` | Generation state: `status`, `section_titles`, `section_done`, `completed_requests`, `total_requests`, `error`. |
+| `<row>.sections/<i>.json` | One file per generated section, index-named and safe for concurrent writers. |
+| `<row>.json` | The final preparation guide, written when generation completes. |
+| `<row>.paper.txt` | Persisted paper text, reused as chat context. |
+| `<row>.chat.json` | Chat record with `messages` and `links`. |
+
+## Write safety
+
+JSON writes use a temp-file-then-replace atomic pattern (`storage._write_json`): the payload is written to a sibling `.tmp` file and then `Path.replace`d over the target, so a crash cannot leave a half-written JSON document. `meta.json` and `raw.txt` are written directly on session creation. Same-file state writes are serialized by the per-`(sid, row)` preparation lock.
+
+Deleting a session removes the whole directory (`storage.delete_session`), which is why the history page can cleanly drop sessions.
+
+Related: [architecture.md](architecture.md) · [development.md](development.md)
