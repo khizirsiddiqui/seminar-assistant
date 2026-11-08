@@ -1,4 +1,5 @@
 {% extends "base.html" %}
+{% block title %}{{ row.paper }} · Seminar Assistant{% endblock %}
 {% block head %}
 <style>
   .prep-layout { display: grid; grid-template-columns: minmax(0, 1fr) 280px; gap: var(--s6); align-items: start; }
@@ -50,7 +51,7 @@
   .gen-form { max-width: 56ch; margin-top: var(--s5); }
   @media (max-width: 860px) {
     .prep-layout { grid-template-columns: minmax(0, 1fr); }
-    .prep-side { position: static; order: -1; }
+    .prep-side { position: static; order: 2; }
     .prep-side .toc-panel { display: none; }
   }
   .chat-dock { position: fixed; left: max(16px, env(safe-area-inset-left, 0px)); bottom: max(16px, env(safe-area-inset-bottom, 0px)); z-index: 30; }
@@ -137,7 +138,7 @@
     {% if section_titles %}
     {% set done_titles = guide_sections | map(attribute="title") | list %}
     <div class="section-checklist">
-      <p class="card-title">Sections</p>
+      <h2 class="card-title">Sections</h2>
       <ul class="toc">
         {% for title in section_titles %}
         <li class="{{ 'is-done' if title in done_titles else '' }}">{{ title }}</li>
@@ -154,11 +155,11 @@
     <div class="row-actions" style="margin-top:var(--s3)">
       {% if state.status == "running" %}
       <form action="/prepare/{{ sid }}/{{ row_index }}/pause" method="post" class="inline-form">
-        <button type="submit" class="secondary small">Pause AI requests</button>
+        <button type="submit" class="secondary small" id="prep-pause-btn">Pause AI requests</button>
       </form>
       {% else %}
       <form action="/prepare/{{ sid }}/{{ row_index }}/resume" method="post" class="inline-form">
-        <button type="submit" class="small">Resume AI requests</button>
+        <button type="submit" class="small" id="prep-resume-btn">Resume AI requests</button>
       </form>
       {% endif %}
     </div>
@@ -172,21 +173,21 @@
   {% if preparation %}
     {% if preparation.short_briefing %}
     <section aria-labelledby="prep-briefing-title">
-      <p class="card-title" id="prep-briefing-title">Executive briefing</p>
+      <h2 class="card-title" id="prep-briefing-title">Executive briefing</h2>
       <div class="lead briefing">{{ preparation.short_briefing | markdown }}</div>
     </section>
     {% endif %}
 
     {% if preparation.prerequisites %}
     <section class="prep-block" aria-labelledby="prep-prerequisites-title">
-      <p class="card-title" id="prep-prerequisites-title">Prerequisites &amp; background</p>
+      <h2 class="card-title" id="prep-prerequisites-title">Prerequisites &amp; background</h2>
       <div class="prep-section-content">{{ preparation.prerequisites | markdown }}</div>
     </section>
     {% endif %}
 
     {% if guide_sections %}
     <section class="prep-block" aria-labelledby="prep-guide-title">
-      <p class="card-title" id="prep-guide-title">Preparation guide</p>
+      <h2 class="card-title" id="prep-guide-title">Preparation guide</h2>
       {% for section in guide_sections %}
       <details class="prep-section" id="section-{{ loop.index }}" open>
         <summary><h3>{{ section.title }}</h3></summary>
@@ -243,7 +244,9 @@
           action="/prepare/{{ sid }}/{{ row_index }}/clear"
           method="post"
           class="inline-form"
-          onsubmit="return confirm('Clear this preparation guide? This cannot be undone.');">
+          data-confirm-title="Clear this preparation guide?"
+          data-confirm-body="Every generated section for this paper is deleted. This cannot be undone."
+          data-confirm-accept="Clear guide">
       <button type="submit" id="prep-clear-btn" class="danger small">Clear preparation</button>
     </form>
     {% endif %}
@@ -253,7 +256,7 @@
 <aside class="prep-side" aria-label="Paper details">
   {% if preparation and preparation.source %}
   <div class="panel">
-    <p class="card-title" id="prep-source-title">Paper source</p>
+    <h2 class="card-title" id="prep-source-title">Paper source</h2>
     <dl class="detail-grid">
       <dt class="muted">arXiv</dt>
       <dd class="mono">
@@ -276,7 +279,7 @@
   {% set duration_seconds = (preparation.duration_seconds if preparation and preparation.duration_seconds is defined and preparation.duration_seconds is not none else (state.duration_seconds if state and state.duration_seconds is defined and state.duration_seconds is not none else None)) %}
   {% if (tokens_used or duration_seconds is not none) and not (state and state.status in ("running", "paused")) %}
   <div class="panel">
-    <p class="card-title">LLM usage</p>
+    <h2 class="card-title">LLM usage</h2>
     {% if tokens_used %}
     <p class="field-hint">Tokens consumed: {{ tokens_used.total_tokens | default(0) }}</p>
     {% endif %}
@@ -287,7 +290,7 @@
   {% endif %}
   {% if guide_sections or section_titles %}
   <div class="panel toc-panel">
-    <p class="card-title">On this page</p>
+    <h2 class="card-title">On this page</h2>
     <ul class="toc">
       {% for section in guide_sections %}
       <li><a href="#section-{{ loop.index }}">{{ section.title }}</a></li>
@@ -305,9 +308,9 @@
 
 <div class="chat-dock">
   <button type="button" id="chat-toggle" aria-expanded="false" aria-controls="chat-panel"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 11.5a7.5 7.5 0 0 1-10.9 6.7L4 19l.9-4.6A7.5 7.5 0 1 1 20 11.5z"/></svg>Ask about this paper</button>
-  <aside id="chat-panel" hidden role="dialog" aria-label="Chat about this paper">
+  <aside id="chat-panel" hidden role="dialog" aria-labelledby="chat-title">
     <div class="chat-head">
-      <p class="card-title">Ask about this paper <span class="chat-ai">AI</span></p>
+      <h2 class="card-title" id="chat-title">Ask about this paper <span class="chat-ai" aria-hidden="true">AI</span></h2>
       <button type="button" id="chat-close" aria-label="Close chat"><svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18"/></svg></button>
     </div>
     <div class="chat-context">
@@ -345,7 +348,22 @@
       .then(function (html) {
         var next = new DOMParser().parseFromString(html, "text/html").querySelector(".prep-layout");
         var cur = document.querySelector(".prep-layout");
-        if (next && cur) cur.innerHTML = next.innerHTML;
+        if (!next || !cur) return;
+        var active = document.activeElement;
+        var activeId = active && cur.contains(active) ? active.id : null;
+        var before = {}, openIds = [];
+        cur.querySelectorAll("details.prep-section").forEach(function (d) {
+          before[d.id] = true;
+          if (d.open) openIds.push(d.id);
+        });
+        cur.innerHTML = next.innerHTML;
+        cur.querySelectorAll("details.prep-section").forEach(function (d) {
+          if (before[d.id]) d.open = openIds.indexOf(d.id) !== -1;
+        });
+        if (activeId) {
+          var again = cur.querySelector("#" + activeId);
+          if (again) again.focus();
+        }
         if (window.initGuideNav) window.initGuideNav();
       });
   }
@@ -598,7 +616,9 @@
     }
 
     clearBtn.addEventListener("click", async function () {
-      if (!confirm("Clear this conversation?")) return;
+      if (!(await window.sgConfirm({title: "Clear this conversation?",
+                                    body: "The messages in this chat are deleted. The guide is not affected.",
+                                    confirm: "Clear chat"}))) return;
       var response = await fetch(chatBase + "/clear", {method: "POST"});
       var data = await readJson(response);
       if (response.ok) { messagesEl.replaceChildren(); updateHint(); }

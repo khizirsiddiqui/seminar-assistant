@@ -1,4 +1,5 @@
 {% extends "base.html" %}
+{% block title %}{{ meta.course_title if meta.course_title else (meta.source_filename or "Seminar session") }} · Seminar Assistant{% endblock %}
 {% block head %}
 <style>
   .timeline { background: var(--surface); border: 1px solid var(--rule); border-radius: var(--r); margin: 0 0 var(--s4); }
@@ -13,7 +14,7 @@
   .talk { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: var(--s3); align-items: start; }
   .talk h3 { font-size: 1.2rem; font-weight: 500; overflow-wrap: anywhere; }
   .talk .who { color: var(--ink-2); font-size: .9rem; margin: var(--s1) 0 0; }
-  .lede { display: flex; flex-wrap: wrap; gap: var(--s1) var(--s4); color: var(--ink-2); font-size: .9rem; align-items: center; }
+  .lede { display: flex; flex-wrap: wrap; gap: var(--s1) var(--s4); color: var(--ink-2); font-size: .9rem; align-items: center; overflow-wrap: anywhere; }
   .actions-bar { display: flex; gap: var(--s3); align-items: center; flex-wrap: wrap; margin-top: var(--s5); }
   .actions-bar .spacer { margin-left: auto; }
   .button.prepare-fetching { background: var(--warn-soft); color: var(--warn); border-color: var(--warn); }
@@ -43,7 +44,7 @@
   <p class="eyebrow">Session <code>{{ sid }}</code></p>
   <h1>{{ meta.course_title if meta.course_title else (meta.source_filename or "Seminar session") }}</h1>
   <div class="lede">
-    {% if status == "generated" %}<span class="badge success">generated</span>{% else %}<span class="badge muted">parsed</span>{% endif %}
+    {% if status == "generated" %}<span class="badge success">Calendar created</span>{% else %}<span class="badge plain">Not scheduled yet</span>{% endif %}
     <span>{{ meta.venue }}</span>
     {% if meta.source_filename %}<span class="mono">{{ meta.source_filename }}</span>{% endif %}
   </div>
@@ -79,11 +80,11 @@
       {% if with_prepare %}
       {% set prep_status = prepare_statuses[loop.index0] if prepare_statuses else "pending" %}
       {% if prep_status == "generated" %}
-      <a class="button success small" href="/prepare/{{ sid }}/{{ loop.index0 }}" title="Guide ready">Prepare <span class="mono" aria-hidden="true">✓</span></a>
+      <a class="button success small" href="/prepare/{{ sid }}/{{ loop.index0 }}" title="Guide ready" aria-label="Prepare guide for {{ row.paper }}">Prepare <span class="mono" aria-hidden="true">✓</span></a>
       {% elif prep_status == "fetching" %}
-      <a class="button prepare-fetching small" href="/prepare/{{ sid }}/{{ loop.index0 }}" title="Generating">Prepare <span class="spinner" aria-hidden="true"></span></a>
+      <a class="button prepare-fetching small" href="/prepare/{{ sid }}/{{ loop.index0 }}" title="Generating" aria-label="Prepare guide for {{ row.paper }}">Prepare <span class="spinner" aria-hidden="true"></span></a>
       {% else %}
-      <a class="button secondary small" href="/prepare/{{ sid }}/{{ loop.index0 }}">Prepare</a>
+      <a class="button secondary small" href="/prepare/{{ sid }}/{{ loop.index0 }}" aria-label="Prepare guide for {{ row.paper }}">Prepare</a>
       {% endif %}
       {% endif %}
     </div>
@@ -94,21 +95,22 @@
 {% endmacro %}
 
 {% if status == "parsed" %}
-<p class="card-title section-label">Parsed sessions (not yet selected for the calendar)</p>
+<h2 class="card-title section-label">Parsed sessions (not yet selected for the calendar)</h2>
 {{ talks(rows, False, []) }}
-<p class="muted">This schedule was parsed but no calendar was generated yet.</p>
+<p class="muted">No calendar has been created for this schedule yet.</p>
 <div class="actions-bar">
   <a class="button" href="/confirm/{{ sid }}">Resume — confirm &amp; select sessions</a>
 {% else %}
-<p class="card-title section-label">Selected sessions</p>
+<h2 class="card-title section-label">Selected sessions</h2>
 {{ talks(rows, True, prepare_statuses) }}
 <div class="actions-bar">
   <a class="button success" href="/download/{{ sid }}">Download .ics</a>
 {% endif %}
   <a class="button secondary" href="/session/{{ sid }}/edit">Edit</a>
-  <a href="/edit/{{ sid }}" class="visually-hidden" aria-hidden="true" tabindex="-1">Edit</a>
   <form action="/delete/{{ sid }}" method="post" class="inline-form spacer"
-        onsubmit="return confirm('Delete this seminar session?')">
+        data-confirm-title="Delete this seminar session?"
+        data-confirm-body="This removes the session's saved schedule, calendar and preparation guides."
+        data-confirm-accept="Delete session">
     <button type="submit" class="danger">Delete this session</button>
   </form>
 </div>

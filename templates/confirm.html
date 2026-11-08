@@ -1,4 +1,5 @@
 {% extends "base.html" %}
+{% block title %}Confirm {{ rows|length }} session{{ '' if rows|length == 1 else 's' }} · Seminar Assistant{% endblock %}
 {% block content %}
 <ol class="stage-line" aria-label="Progress">
   <li class="done"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m5 12 5 5 9-10"/></svg>Parse</li>
@@ -15,7 +16,8 @@
 
 <form action="/generate/{{ sid }}" method="post">
   <div class="card">
-    <p class="card-title">Event details</p>
+    <h2 class="card-title" id="event-details-title">Event details</h2>
+    <fieldset aria-labelledby="event-details-title">
     <label for="course_title">Seminar course <span class="muted">(optional)</span></label>
     <input type="text" id="course_title" name="course_title" value="{{ meta.course_title }}" placeholder="e.g. Seminar: Advanced Machine Learning">
     <p class="field-hint">Used as the calendar event title.</p>
@@ -34,10 +36,11 @@
         <input type="time" id="end_time" name="end_time" value="{{ meta.end_time }}" required>
       </div>
     </div>
+    </fieldset>
   </div>
 
   <div class="card">
-    <p class="card-title">Sessions</p>
+    <h2 class="card-title">Sessions</h2>
     <div class="pick-list">
       <div class="pick-head">
         <input type="checkbox" id="toggle-all" checked title="Select all / deselect all" aria-label="Select all sessions">

@@ -1,4 +1,5 @@
 {% extends "base.html" %}
+{% block title %}New schedule · Seminar Assistant{% endblock %}
 {% block head %}
 <style>
   .intake { display: grid; grid-template-columns: minmax(0, 1fr) 280px; gap: var(--s6); align-items: start; }
@@ -31,13 +32,13 @@
 
 {% if recent %}
 <section class="recent" aria-label="Recent seminars">
-  <p class="card-title">Pick up where you left off</p>
+  <h2 class="card-title">Pick up where you left off</h2>
   <ul class="recent-list">
     {% for s in recent %}
     <li><a href="/session/{{ s.id }}">
       <span class="recent-title">{{ s.course_title if s.course_title else s.source_filename }}</span>
       <span class="recent-meta">
-        {% if s.status == "generated" %}<span class="badge success">generated</span>{% else %}<span class="badge muted">parsed</span>{% endif %}
+        {% if s.status == "generated" %}<span class="badge success">Calendar created</span>{% else %}<span class="badge plain">Not scheduled yet</span>{% endif %}
         <span class="mono">{{ s.talk_count }} talk{{ '' if s.talk_count == 1 else 's' }}</span>
         {% if s.status == "generated" %}<span class="mono">{{ s.prepared_count }} guide{{ '' if s.prepared_count == 1 else 's' }}</span>{% endif %}
       </span>
@@ -50,7 +51,7 @@
 <div class="intake">
 <form id="parse-form" action="/parse" method="post" enctype="multipart/form-data">
   <div class="card">
-    <p class="card-title"><span class="step-num">1</span> Schedule</p>
+    <h2 class="card-title"><span class="step-num">1</span> Schedule</h2>
 
     <div class="dropzone" id="dropzone">
       <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8z"/><path d="M14 3v5h5"/><path d="M12 17v-6m-3 3 3-3 3 3"/></svg>
@@ -66,7 +67,7 @@
   </div>
 
   <div class="card">
-    <p class="card-title"><span class="step-num">2</span> When &amp; where</p>
+    <h2 class="card-title"><span class="step-num">2</span> When &amp; where</h2>
 
     <label for="course_title">Seminar course <span class="muted">(optional)</span></label>
     <input type="text" id="course_title" name="course_title" placeholder="e.g. Seminar: Advanced Machine Learning">
@@ -168,16 +169,8 @@
     function showParsing() {
       label.innerHTML = spinnerHtml + "AI is parsing your schedule…";
       fill.style.transition = "none";
-      fill.style.width = "15%";
-      clearInterval(label._t);
-      var inc = true;
-      label._t = setInterval(function () {
-        var w = parseFloat(fill.style.width);
-        w += inc ? 3 : -3;
-        if (w >= 90) inc = false;
-        if (w <= 10) inc = true;
-        fill.style.width = w + "%";
-      }, 120);
+      fill.style.width = "";
+      bar.classList.add("indeterminate");
     }
     xhr.upload.addEventListener("load", showParsing);
 
@@ -190,7 +183,7 @@
     xhr.addEventListener("load", function () {
       // NOTE: XHR auto-follows the 303 redirect, so the final status is 200
       // with the confirm page HTML — success/failure is detected by content.
-      clearInterval(label._t);
+      bar.classList.remove("indeterminate");
       var doc = new DOMParser().parseFromString(xhr.responseText, "text/html");
       var msg = doc.querySelector(".error");
       if (msg) {
@@ -204,7 +197,7 @@
     });
 
     xhr.addEventListener("error", function () {
-      clearInterval(label._t);
+      bar.classList.remove("indeterminate");
       hide();
       btn.disabled = false;
       showError("Request failed. Is the server running?");

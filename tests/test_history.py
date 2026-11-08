@@ -29,15 +29,15 @@ def test_parsed_only_session_is_resumable(tmp_path, monkeypatch):
     client = make_client(tmp_path, monkeypatch, rows)
     sid = _parse(client)
 
-    # history lists it with status "parsed"
+    # history lists it with the in-app status wording
     page = client.get("/history").text
-    assert sid in page and "parsed" in page.lower()
+    assert sid in page and "Not scheduled yet" in page
 
     # session detail works without selected.json
     detail = client.get(f"/session/{sid}")
     assert detail.status_code == 200
     assert "Alice" in detail.text
-    assert "parsed" in detail.text.lower() and "resume" in detail.text.lower()
+    assert "Not scheduled yet" in detail.text and "resume" in detail.text.lower()
     assert f'/confirm/{sid}' in detail.text
     assert "delete" in detail.text.lower()
     # generated-state assertions belong in test_generated_session_detail

@@ -1,13 +1,14 @@
 {% extends "base.html" %}
+{% block title %}History · Seminar Assistant{% endblock %}
 {% block head %}
 <style>
   .session-list { list-style: none; margin: 0; padding: 0; background: var(--surface); border: 1px solid var(--rule); border-radius: var(--r); overflow: hidden; }
   .session-item { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: var(--s2) var(--s4); align-items: center; padding: var(--s4) var(--s5); transition: background .15s; }
   .session-item + .session-item { border-top: 1px solid var(--rule); }
   .session-item:hover { background: var(--surface-2); }
-  .session-item h2 { font-size: 1.25rem; margin: 0 0 var(--s1); overflow-wrap: anywhere; }
-  .session-item h2 a { color: var(--ink); text-decoration: none; }
-  .session-item h2 a:hover { color: var(--accent); }
+  .session-item h3 { font-size: 1.25rem; font-weight: 500; margin: 0 0 var(--s1); overflow-wrap: anywhere; }
+  .session-item h3 a { color: var(--ink); text-decoration: none; }
+  .session-item h3 a:hover { color: var(--accent); }
   .session-meta { display: flex; flex-wrap: wrap; gap: var(--s1) var(--s4); align-items: center; color: var(--ink-2); font-size: .88rem; }
   .session-meta .mono { font-size: .8rem; }
   .session-progress { display: flex; align-items: center; gap: var(--s3); margin-top: var(--s3); max-width: 22rem; font-size: .8rem; color: var(--ink-2); }
@@ -31,9 +32,9 @@
 {% macro session_item(s) %}
   <li class="session-item">
     <div>
-      <h2><a href="/session/{{ s.id }}">{{ s.course_title if s.course_title else s.source_filename }}</a></h2>
+      <h3><a href="/session/{{ s.id }}">{{ s.course_title if s.course_title else s.source_filename }}</a></h3>
       <div class="session-meta">
-        {% if s.status == "generated" %}<span class="badge success">generated</span>{% else %}<span class="badge muted">parsed</span>{% endif %}
+        {% if s.status == "generated" %}<span class="badge success">Calendar created</span>{% else %}<span class="badge plain">Not scheduled yet</span>{% endif %}
         <span class="mono">{{ s.talk_count }} talk{{ '' if s.talk_count == 1 else 's' }}</span>
         {% if s.first_date %}<span class="mono">{{ s.first_date }}{% if s.last_date != s.first_date %} → {{ s.last_date }}{% endif %}</span>{% endif %}
         <span>{{ s.venue }}</span>
@@ -49,7 +50,9 @@
     <div class="session-actions">
       <a class="button secondary small" href="/session/{{ s.id }}">View</a>
       <form action="/delete/{{ s.id }}" method="post" class="inline-form"
-            onsubmit="return confirm('Delete this seminar session?')">
+            data-confirm-title="Delete this seminar session?"
+            data-confirm-body="The schedule, calendar and preparation guides for this session are removed from disk."
+            data-confirm-accept="Delete seminar">
         <button type="submit" class="danger small">Delete</button>
       </form>
     </div>
