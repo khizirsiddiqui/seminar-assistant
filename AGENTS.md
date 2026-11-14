@@ -103,6 +103,7 @@ Required env vars (see `.env.example`; loaded by `app/config.py` from `.env`):
 - Background preparation runs in a daemon thread; tests poll persisted state rather than waiting on the thread object.
 
 ### Rendering
+- UI style (flat 2px-bordered surfaces, no shadows, light only) is defined by the shared tokens and components in `templates/base.html`.
 - `render_markdown` in `app/main.py` converts Markdown and sanitizes with `bleach` (allowed tags/attrs/protocols; fenced code + sane lists). Registered as the Jinja `markdown` filter.
 - LLM prompt guidance matches the allowlist: no headings above level 4, no tables/images/LaTeX.
 - Templates expect `request` in context (Starlette/FastAPI style) and rely on `303` redirects for POST actions.

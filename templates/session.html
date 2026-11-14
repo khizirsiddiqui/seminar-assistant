@@ -2,17 +2,17 @@
 {% block title %}{{ meta.course_title if meta.course_title else (meta.source_filename or "Seminar session") }} · Seminar Assistant{% endblock %}
 {% block head %}
 <style>
-  .timeline { background: var(--surface); border: 1px solid var(--rule); border-radius: var(--r); margin: 0 0 var(--s4); }
+  .timeline { background: var(--surface); border: 2px solid var(--rule); border-radius: var(--r); margin: 0 0 var(--s4); }
   .day { display: grid; grid-template-columns: 8rem minmax(0, 1fr); gap: var(--s4); padding: var(--s4) var(--s5); }
-  .day + .day { border-top: 1px solid var(--rule); }
+  .day + .day { border-top: 2px solid var(--rule); }
   .day-date { padding-top: .25rem; display: flex; flex-direction: column; gap: var(--s1); align-items: flex-start; }
-  .day-date .mono { color: var(--accent); font-weight: 500; font-size: .85rem; }
+  .day-date .mono { color: var(--green-text); font-weight: 700; font-size: .85rem; }
   .day.is-past .day-date .mono { color: var(--ink-2); }
   .day.is-past .talk h3 { color: var(--ink-2); }
-  .day.is-next { background: var(--accent-soft); }
+  .day.is-next { background: var(--green-soft); }
   .talks { display: flex; flex-direction: column; gap: var(--s4); min-width: 0; }
   .talk { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: var(--s3); align-items: start; }
-  .talk h3 { font-size: 1.2rem; font-weight: 500; overflow-wrap: anywhere; }
+  .talk h3 { font-size: 1.2rem; font-weight: 700; overflow-wrap: anywhere; }
   .talk .who { color: var(--ink-2); font-size: .9rem; margin: var(--s1) 0 0; }
   .lede { display: flex; flex-wrap: wrap; gap: var(--s1) var(--s4); color: var(--ink-2); font-size: .9rem; align-items: center; overflow-wrap: anywhere; }
   .actions-bar { display: flex; gap: var(--s3); align-items: center; flex-wrap: wrap; margin-top: var(--s5); }

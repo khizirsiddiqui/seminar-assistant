@@ -2,13 +2,13 @@
 {% block title %}History · Seminar Assistant{% endblock %}
 {% block head %}
 <style>
-  .session-list { list-style: none; margin: 0; padding: 0; background: var(--surface); border: 1px solid var(--rule); border-radius: var(--r); overflow: hidden; }
+  .session-list { list-style: none; margin: 0; padding: 0; background: var(--surface); border: 2px solid var(--rule); border-radius: var(--r); overflow: hidden; }
   .session-item { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: var(--s2) var(--s4); align-items: center; padding: var(--s4) var(--s5); transition: background .15s; }
-  .session-item + .session-item { border-top: 1px solid var(--rule); }
+  .session-item + .session-item { border-top: 2px solid var(--rule); }
   .session-item:hover { background: var(--surface-2); }
   .session-item h3 { font-size: 1.25rem; font-weight: 500; margin: 0 0 var(--s1); overflow-wrap: anywhere; }
   .session-item h3 a { color: var(--ink); text-decoration: none; }
-  .session-item h3 a:hover { color: var(--accent); }
+  .session-item h3 a:hover { color: var(--link); }
   .session-meta { display: flex; flex-wrap: wrap; gap: var(--s1) var(--s4); align-items: center; color: var(--ink-2); font-size: .88rem; }
   .session-meta .mono { font-size: .8rem; }
   .session-progress { display: flex; align-items: center; gap: var(--s3); margin-top: var(--s3); max-width: 22rem; font-size: .8rem; color: var(--ink-2); }
