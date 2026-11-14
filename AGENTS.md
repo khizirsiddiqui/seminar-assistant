@@ -30,10 +30,14 @@ Key flows:
 
 ### Preparation state machine
 
+`app/state.py` owns the vocabulary, the transition table, the run registry, reconciliation and every derived read model (prepare view, session view, history summaries, status payload). Routes and templates must consume those instead of re-deriving from file checks and raw status strings.
+
 Generation state lives in `preparation/<row_index>.state.json`:
-- `status`: `running` → `paused` / `complete` / `error`
+- `status`: `running` → `paused` / `complete` / `error` (persisted values are frozen)
+- `run_id` / `interrupted`: a persisted `running` with no live worker reconciles to `paused` + `interrupted`
+- `phase`: `resolving` / `titles` / `sections` / `finishing`
 - `section_done`: boolean list, one entry per section including the 2 fixed ones (resume skips `True` AI entries; the two fixed entries are set together by the closing request)
-- `completed_requests = 1 + done AI sections + 1 if the closing request is done` (`_completed_requests`)
+- `completed_requests = 1 + done AI sections + 1 if the closing request is done` (`state.completed_requests`)
 - `total_requests = 1 + len(section_titles) + 1` (titles + AI sections + closing)
 
 Pause/resume:
@@ -92,8 +96,8 @@ Required env vars (see `.env.example`; loaded by `app/config.py` from `.env`):
 - Preparation calls share `PREPARATION_COMMON_PROMPT` + paper text as a common prefix; only the trailing task prompt varies (keeps provider prompt-prefix caches reusable).
 
 ### Concurrency / state management
-- `_active_generations` + `_active_generations_lock` prevent duplicating a preparation thread per `(sid, row_index)`.
-- `_preparation_state_locks` is a per-`(sid, row_index)` lock. **All state read-modify-save operations (including pause/resume endpoints and `_mark_section_done`) must hold this lock; never hold it during LLM calls.**
+- `app.state.claim_run` / `finish_run` (with `_runs_guard`) prevent duplicating a preparation thread per `(sid, row_index)`; the claim happens before any state mutation.
+- `app.state.lock_for(sid, row_index)` is a per-guide lock. **All state read-modify-save operations (including pause/resume endpoints and `_mark_section_done`) must hold this lock; never hold it during LLM calls.** Lock order is always `_runs_guard` before `lock_for`.
 - A local `tokens_lock` guards the shared token accumulator when multiple section workers report usage.
 - `storage.save_section` writes index-named files (`0.json`, `1.json`, …) which are safe for concurrent writers; `storage.save_generation_state` relies on the per-run lock for same-file writes.
 - Background preparation runs in a daemon thread; tests poll persisted state rather than waiting on the thread object.

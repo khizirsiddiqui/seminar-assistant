@@ -19,27 +19,38 @@ index (/) → POST /parse → /confirm/{sid}
    - writes one closing request that produces the fixed sections and the executive briefing,
    - saves each section individually and marks the state `complete` when done.
 
-## Preparation state machine
+## State machines
 
-Generation state lives in `preparation/<row_index>.state.json` under the session directory and supports four statuses:
+All vocabulary, legal transitions, run registration, reconciliation and read models live in `app/state.py`. Routes and templates consume its derived fields instead of re-deriving facts from file checks and status strings.
 
-- `running` — sections are being generated.
-- `paused` — the user asked to pause; in-flight workers finish and save, not-yet-started workers skip before calling the LLM.
-- `complete` — every section plus the closing request is saved and the final guide record is written.
-- `error` — a failure was caught and stored with a user-facing `error` message.
+Persisted values are frozen:
+
+- generation `status`: `running`, `paused`, `complete`, `error`
+- session stage: `parsed` / `generated` (the existence of `selected.json`)
+
+Everything else is derived. The generation transition table is documented in that module's docstring; events are `start`, `pause`, `resume`, `complete`, `fail`, `interrupt`, `clear`, and any pair not in the table raises `InvalidTransition`, whose message is user-facing (rendered as a `409`).
+
+Generation state lives in `preparation/<row_index>.state.json`:
+
+- `status` — `running` while sections are generated; `paused` when the user asks to pause (in-flight workers finish and save, not-yet-started workers skip before calling the LLM); `complete` once the final record is written; `error` with a user-facing `error` message.
+- `run_id` — set when a worker claims the guide; a persisted `running` state whose `run_id` has no live worker is reconciled to `paused` + `interrupted` so a restart cannot leave the page spinning forever.
+- `interrupted` — set by that reconciliation. An interrupted guide is not "active": it offers resume, regenerate and clear.
+- `phase` — `resolving`, `titles`, `sections`, `finishing`; drives the status line label.
 
 Bookkeeping fields:
 
-- `section_done` — one boolean per section, including the two fixed ones. Resume skips entries that are already `True`; the two fixed entries are set together by the closing request.
+- `section_done` — one boolean per section, including the two fixed ones. Resume skips entries that are already `True`; the two fixed entries are set together by the closing request. Legacy `completed_sections` migrates on first read.
 - `completed_requests` — `1 + done AI sections + 1 if the closing request is done`.
 - `total_requests` — `1 + len(section_titles) + 1` (titles + AI sections + closing).
 
-Resume flips the status back to `running` on a new thread that reuses `section_done`. Regenerate clears cached preparation and sections when the state is terminal. The prepare page polls `/prepare/{sid}/{row}` with a full page reload every 1s while running or paused.
+Guide display status is derived with a fixed precedence: final `<row>.json` → `generated`; `error` → `failed`; `running`/`paused` → `interrupted` when flagged, else `fetching`/`paused`; `complete` without a final record or orphaned section files → `partial`; otherwise `pending`.
+
+Resume flips the status back to `running` on a new thread that reuses `section_done`. Regenerate clears cached preparation and sections when the state is terminal. The prepare page polls `/prepare/{sid}/{row}/status` every 1s while the guide is active.
 
 ## Concurrency
 
-- `_active_generations` + `_active_generations_lock` prevent duplicating a preparation thread per `(sid, row_index)`.
-- `_preparation_state_locks` is a per-`(sid, row_index)` lock. All state read-modify-save operations (including pause/resume endpoints and `_mark_section_done`) hold it; it is never held during LLM calls.
+- `app.state._runs` + `_runs_guard` register the live worker per `(sid, row_index)`; the claim happens before any mutation, so a rejected start can never leave `running` with no worker. The registry is in-memory and authoritative for a single-process deployment.
+- `app.state.lock_for` is a per-`(sid, row_index)` lock. All state read-modify-save operations (including pause/resume endpoints and `_mark_section_done`) hold it; it is never held during LLM calls. Lock order is always `_runs_guard` before `lock_for`.
 - A local `tokens_lock` guards the shared token accumulator when multiple section workers report usage.
 - `storage.save_section` writes index-named files (`0.json`, `1.json`, …) which are safe for concurrent writers; `storage.save_generation_state` relies on the per-run lock for same-file writes.
 - Background preparation runs in a daemon thread; tests poll persisted state rather than waiting on the thread object.

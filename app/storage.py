@@ -19,6 +19,12 @@ def _write_json(path: Path, data) -> None:
     tmp.replace(path)
 
 
+def _write_text(path: Path, text: str) -> None:
+    tmp = path.with_suffix(path.suffix + ".tmp")
+    tmp.write_text(text, encoding="utf-8")
+    tmp.replace(path)
+
+
 def create_session(raw_text: str, venue: str, start_time: str, end_time: str,
                    source_filename: str, course_title: str = "") -> str:
     sid = uuid.uuid4().hex[:12]
@@ -27,13 +33,13 @@ def create_session(raw_text: str, venue: str, start_time: str, end_time: str,
     meta = {"id": sid, "created_at": datetime.now(timezone.utc).isoformat(),
             "venue": venue, "start_time": start_time, "end_time": end_time,
             "source_filename": source_filename, "course_title": course_title}
-    (d / "meta.json").write_text(json.dumps(meta, indent=2))
-    (d / "raw.txt").write_text(raw_text, encoding="utf-8")
+    _write_json(d / "meta.json", meta)
+    _write_text(d / "raw.txt", raw_text)
     return sid
 
 
 def save_parsed(sid: str, rows: list[dict]) -> None:
-    (_dir(sid) / "parsed.json").write_text(json.dumps(rows, indent=2))
+    _write_json(_dir(sid) / "parsed.json", rows)
 
 
 def load_parsed(sid: str) -> list[dict]:
@@ -41,7 +47,7 @@ def load_parsed(sid: str) -> list[dict]:
 
 
 def save_selection(sid: str, rows: list[dict]) -> None:
-    (_dir(sid) / "selected.json").write_text(json.dumps(rows, indent=2))
+    _write_json(_dir(sid) / "selected.json", rows)
 
 
 def load_selection(sid: str) -> list[dict]:
@@ -49,7 +55,7 @@ def load_selection(sid: str) -> list[dict]:
 
 
 def save_ics(sid: str, ics_text: str) -> None:
-    (_dir(sid) / "calendar.ics").write_text(ics_text, encoding="utf-8")
+    _write_text(_dir(sid) / "calendar.ics", ics_text)
 
 
 def load_ics(sid: str) -> str:
@@ -154,61 +160,6 @@ def clear_generation_state(sid: str, row_index: int) -> None:
         state_file.unlink()
 
 
-def pause_generation(sid: str, row_index: int) -> bool:
-    state = load_generation_state(sid, row_index)
-    if state is None or state.get("status") != "running":
-        return False
-    state["status"] = "paused"
-    save_generation_state(sid, row_index, state)
-    return True
-
-
-def resume_generation(sid: str, row_index: int) -> bool:
-    state = load_generation_state(sid, row_index)
-    if state is None or state.get("status") != "paused":
-        return False
-    state["status"] = "running"
-    save_generation_state(sid, row_index, state)
-    return True
-
-
-def start_generation(sid: str, row_index: int) -> None:
-    prep_dir = _dir(sid) / "preparation"
-    prep_dir.mkdir(parents=True, exist_ok=True)
-    prep_file = prep_dir / f"{row_index}.json"
-    if prep_file.exists():
-        prep_file.unlink()
-    (prep_dir / f"{row_index}.status.json").write_text(
-        json.dumps({"status": "generating"}))
-
-
-def save_generation_progress(sid: str, row_index: int, sections_count: int) -> None:
-    prep_dir = _dir(sid) / "preparation"
-    status_file = prep_dir / f"{row_index}.status.json"
-    status = {"status": "generating", "sections_count": sections_count}
-    status_file.write_text(json.dumps(status))
-
-
-def complete_generation(sid: str, row_index: int) -> None:
-    status_file = _dir(sid) / "preparation" / f"{row_index}.status.json"
-    if status_file.exists():
-        status_file.unlink()
-
-
-def fail_generation(sid: str, row_index: int, message: str) -> None:
-    prep_dir = _dir(sid) / "preparation"
-    prep_dir.mkdir(parents=True, exist_ok=True)
-    (prep_dir / f"{row_index}.status.json").write_text(
-        json.dumps({"status": "error", "message": message}))
-
-
-def load_generation_status(sid: str, row_index: int) -> dict | None:
-    status_file = _dir(sid) / "preparation" / f"{row_index}.status.json"
-    if not status_file.is_file():
-        return None
-    return json.loads(status_file.read_text())
-
-
 def get_session(sid: str) -> dict:
     return json.loads((_dir(sid) / "meta.json").read_text())
 
@@ -216,7 +167,7 @@ def get_session(sid: str) -> dict:
 def update_session_meta(sid: str, **fields) -> None:
     meta = get_session(sid)
     meta.update(fields)
-    (_dir(sid) / "meta.json").write_text(json.dumps(meta, indent=2))
+    _write_json(_dir(sid) / "meta.json", meta)
 
 
 def list_sessions() -> list[str]:

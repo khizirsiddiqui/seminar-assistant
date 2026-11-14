@@ -19,6 +19,10 @@
   .actions-bar .spacer { margin-left: auto; }
   .button.prepare-fetching { background: var(--warn-soft); color: var(--warn); border-color: var(--warn); }
   .button.prepare-fetching:hover { background: var(--warn-soft); color: var(--warn); border-color: var(--warn); filter: brightness(.95); }
+  .button.prepare-paused { background: var(--warn-soft); color: var(--warn); border-color: var(--warn); }
+  .button.prepare-paused:hover { background: var(--warn-soft); color: var(--warn); border-color: var(--warn); filter: brightness(.95); }
+  .button.prepare-failed { background: var(--bad-soft); color: var(--bad); border-color: var(--bad); }
+  .button.prepare-failed:hover { background: var(--bad-soft); color: var(--bad); border-color: var(--bad); filter: brightness(.95); }
   .section-label { margin-top: var(--s5); }
   @media (max-width: 600px) {
     .day { grid-template-columns: minmax(0, 1fr); gap: var(--s2); padding: var(--s4); }
@@ -56,20 +60,22 @@
   <div class="fact"><dt>Span</dt><dd>{% if first_date %}<span class="mono">{{ first_date }}</span>{% if last_date != first_date %}<br><small>to <span class="mono">{{ last_date }}</span></small>{% endif %}{% else %}—{% endif %}</dd></div>
   {% if status == "generated" %}
   <div class="fact"><dt>Guides ready</dt><dd>{{ prepared_count }} <small>of {{ rows|length }}</small></dd></div>
+  {% if preparing_count %}<div class="fact"><dt>In progress</dt><dd>{{ preparing_count }}</dd></div>{% endif %}
+  {% if failed_count %}<div class="fact"><dt>Failed</dt><dd>{{ failed_count }}</dd></div>{% endif %}
+  {% if partial_count %}<div class="fact"><dt>Partial</dt><dd>{{ partial_count }}</dd></div>{% endif %}
   {% else %}
   <div class="fact"><dt>Saved</dt><dd class="mono" style="font-size:1rem">{{ meta.created_at[:16].replace('T', ' ') }}</dd></div>
   {% endif %}
 </dl>
 
-{% macro talks(rows, with_prepare, prepare_statuses) %}
+{% macro talks(rows, with_prepare, prepare_statuses, row_states) %}
 <div class="timeline">
   {% set st = namespace(prev=None, open=False) %}
   {% for row in rows %}
     {% if row.date != st.prev %}
       {% if st.open %}</div></div>{% endif %}
-      {% set past = row.date < today %}
-      {% set is_next = (row.date == next_date) %}
-      <div class="day{{ ' is-past' if past }}{{ ' is-next' if is_next }}"><div class="day-date"><span class="mono">{{ row.date }}</span>{% if is_next %}<span class="badge info">{{ 'today' if row.date == today else 'next' }}</span>{% elif past %}<span class="badge plain">past</span>{% endif %}</div><div class="talks">
+      {% set timing = row_states[loop.index0] %}
+      <div class="day{{ ' is-past' if timing == 'past' }}{{ ' is-next' if timing in ('next', 'today') }}"><div class="day-date"><span class="mono">{{ row.date }}</span>{% if timing == 'today' %}<span class="badge info">today</span>{% elif timing == 'next' %}<span class="badge info">next</span>{% elif timing == 'past' %}<span class="badge plain">past</span>{% endif %}</div><div class="talks">
       {% set st.open = True %}
     {% endif %}
     <div class="talk">
@@ -83,6 +89,14 @@
       <a class="button success small" href="/prepare/{{ sid }}/{{ loop.index0 }}" title="Guide ready" aria-label="Prepare guide for {{ row.paper }}">Prepare <span class="mono" aria-hidden="true">✓</span></a>
       {% elif prep_status == "fetching" %}
       <a class="button prepare-fetching small" href="/prepare/{{ sid }}/{{ loop.index0 }}" title="Generating" aria-label="Prepare guide for {{ row.paper }}">Prepare <span class="spinner" aria-hidden="true"></span></a>
+      {% elif prep_status == "paused" %}
+      <a class="button prepare-paused small" href="/prepare/{{ sid }}/{{ loop.index0 }}" data-guide-state="paused" title="Paused" aria-label="Prepare guide for {{ row.paper }}">Prepare <span class="mono" aria-hidden="true">II</span></a>
+      {% elif prep_status == "interrupted" %}
+      <a class="button prepare-paused small" href="/prepare/{{ sid }}/{{ loop.index0 }}" data-guide-state="interrupted" title="Interrupted — open to resume" aria-label="Prepare guide for {{ row.paper }}">Prepare <span class="mono" aria-hidden="true">II</span></a>
+      {% elif prep_status == "failed" %}
+      <a class="button prepare-failed small" href="/prepare/{{ sid }}/{{ loop.index0 }}" data-guide-state="failed" title="Generation failed — open to see the error" aria-label="Prepare guide for {{ row.paper }}">Prepare <span class="mono" aria-hidden="true">!</span></a>
+      {% elif prep_status == "partial" %}
+      <a class="button secondary small" href="/prepare/{{ sid }}/{{ loop.index0 }}" data-guide-state="partial" title="Partially generated — open to regenerate" aria-label="Prepare guide for {{ row.paper }}">Prepare</a>
       {% else %}
       <a class="button secondary small" href="/prepare/{{ sid }}/{{ loop.index0 }}" aria-label="Prepare guide for {{ row.paper }}">Prepare</a>
       {% endif %}
@@ -96,13 +110,13 @@
 
 {% if status == "parsed" %}
 <h2 class="card-title section-label">Parsed sessions (not yet selected for the calendar)</h2>
-{{ talks(rows, False, []) }}
+{{ talks(rows, False, [], row_states) }}
 <p class="muted">No calendar has been created for this schedule yet.</p>
 <div class="actions-bar">
   <a class="button" href="/confirm/{{ sid }}">Resume — confirm &amp; select sessions</a>
 {% else %}
 <h2 class="card-title section-label">Selected sessions</h2>
-{{ talks(rows, True, prepare_statuses) }}
+{{ talks(rows, True, prepare_statuses, row_states) }}
 <div class="actions-bar">
   <a class="button success" href="/download/{{ sid }}">Download .ics</a>
 {% endif %}

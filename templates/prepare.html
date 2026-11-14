@@ -104,8 +104,7 @@
 </style>
 {% endblock %}
 {% block content %}
-{% set guide_sections = (sections if sections else (preparation.sections if preparation else [])) %}
-<div class="prep-head">
+<div class="prep-head" data-guide-state="{{ guide_status }}" data-generation-status="{{ state.status if state else 'missing' }}">
   <p class="eyebrow">Prepare for a presentation</p>
   <h1 class="paper-title">{{ row.paper }}</h1>
   <p class="muted"><span class="mono">{{ row.date }}</span> · {{ row.student }}</p>
@@ -117,26 +116,27 @@
   <div class="alert-error" role="alert">{{ error }}</div>
   {% endif %}
 
-  {% if state and state.status in ("running", "paused") %}
+  {% if is_active or is_interrupted %}
   <div class="status-panel">
     <div class="progress-container visible" id="prep-progress" role="status">
       <p class="progress-label status-line" aria-live="polite">
-        {% if state.status != "paused" %}<span class="spinner" aria-hidden="true"></span>{% endif %}
-        {% if state.status == "paused" %}Paused{% else %}Generating preparation…{% endif %}
+        {% if not is_paused %}<span class="spinner" aria-hidden="true"></span>{% endif %}
+        {% if is_interrupted %}Interrupted{% elif is_paused %}Paused{% else %}{{ phase_label }}…{% endif %}
       </p>
 
-      {% if state.total_requests %}
+      {% if state and state.total_requests %}
       <div class="progress-bar-track" style="margin-top:var(--s3)">
-        <div class="progress-bar-fill"
-             style="width: {{ (state.completed_requests / state.total_requests * 100) | round(0) | int }}%"></div>
+        <div class="progress-bar-fill" style="width: {{ progress_percent }}%"></div>
       </div>
       <p class="progress-label">
         {{ state.completed_requests }} of {{ state.total_requests }} AI requests complete
       </p>
       {% endif %}
     </div>
+    {% if is_interrupted %}
+    <p class="progress-label" role="status" style="margin-top: var(--s3)">Generation was interrupted when the server restarted. Resume to continue.</p>
+    {% endif %}
     {% if section_titles %}
-    {% set done_titles = guide_sections | map(attribute="title") | list %}
     <div class="section-checklist">
       <h2 class="card-title">Sections</h2>
       <ul class="toc">
@@ -153,11 +153,11 @@
     <p class="progress-label" style="margin-top: var(--s2)">Duration: {{ "%.1f"|format(state.duration_seconds | default(0)) }}s</p>
     {% endif %}
     <div class="row-actions" style="margin-top:var(--s3)">
-      {% if state.status == "running" %}
+      {% if actions.pause %}
       <form action="/prepare/{{ sid }}/{{ row_index }}/pause" method="post" class="inline-form">
         <button type="submit" class="secondary small" id="prep-pause-btn">Pause AI requests</button>
       </form>
-      {% else %}
+      {% elif actions.resume %}
       <form action="/prepare/{{ sid }}/{{ row_index }}/resume" method="post" class="inline-form">
         <button type="submit" class="small" id="prep-resume-btn">Resume AI requests</button>
       </form>
@@ -168,6 +168,10 @@
 
   {% if generation_error %}
   <div class="alert-error" role="alert">{{ generation_error }}</div>
+  {% endif %}
+
+  {% if guide_status == "partial" %}
+  <div class="alert-error" role="status">This guide is incomplete: {{ guide_sections|length }} of {{ total_sections }} sections were saved. Regenerate to finish it.</div>
   {% endif %}
 
   {% if preparation %}
@@ -197,7 +201,7 @@
     </section>
     {% endif %}
 
-    {% if not (state and state.status in ("running", "paused")) %}
+    {% if not is_active and actions.regenerate %}
     <form id="prep-regenerate-form"
           action="/prepare/{{ sid }}/{{ row_index }}/regenerate"
           method="post"
@@ -217,7 +221,7 @@
       <p class="muted">Generate an AI preparation guide to get a briefing, background, and section-by-section notes for this talk.</p>
     </div>
 
-    {% if not (state and state.status in ("running", "paused")) %}
+    {% if not is_active and actions.generate %}
     <form id="prep-form"
           class="gen-form"
           action="/prepare/{{ sid }}/{{ row_index }}/generate"
@@ -239,7 +243,7 @@
 
   <div class="prep-footer">
     <a class="back-link" href="/session/{{ sid }}">&larr; Back to session</a>
-    {% if preparation and not (state and state.status in ("running", "paused")) %}
+    {% if preparation and actions.clear %}
     <form id="prep-clear-form"
           action="/prepare/{{ sid }}/{{ row_index }}/clear"
           method="post"
@@ -275,16 +279,16 @@
     {% endif %}
   </div>
   {% endif %}
-  {% set tokens_used = (preparation.tokens if preparation and preparation.tokens else (state.tokens if state else None)) %}
-  {% set duration_seconds = (preparation.duration_seconds if preparation and preparation.duration_seconds is defined and preparation.duration_seconds is not none else (state.duration_seconds if state and state.duration_seconds is defined and state.duration_seconds is not none else None)) %}
-  {% if (tokens_used or duration_seconds is not none) and not (state and state.status in ("running", "paused")) %}
+  {% set tokens_used = tokens %}
+  {% set usage_duration = duration_seconds %}
+  {% if (tokens_used or usage_duration is not none) and not is_active %}
   <div class="panel">
     <h2 class="card-title">LLM usage</h2>
     {% if tokens_used %}
     <p class="field-hint">Tokens consumed: {{ tokens_used.total_tokens | default(0) }}</p>
     {% endif %}
-    {% if duration_seconds is not none %}
-    <p class="field-hint" style="margin-top: var(--s1)">Duration: {{ "%.1f"|format(duration_seconds) }}s</p>
+    {% if usage_duration is not none %}
+    <p class="field-hint" style="margin-top: var(--s1)">Duration: {{ "%.1f"|format(usage_duration) }}s</p>
     {% endif %}
   </div>
   {% endif %}
@@ -336,7 +340,7 @@
   </aside>
 </div>
 
-{% if state and state.status in ("running", "paused") %}
+{% if is_active %}
 <script>
 (function () {
   var statusUrl = "/prepare/{{ sid }}/{{ row_index }}/status";

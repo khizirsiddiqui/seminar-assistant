@@ -35,12 +35,14 @@
   <h2 class="card-title">Pick up where you left off</h2>
   <ul class="recent-list">
     {% for s in recent %}
-    <li><a href="/session/{{ s.id }}">
+    <li><a href="/session/{{ s.id }}" data-session-stage="{{ s.status }}">
       <span class="recent-title">{{ s.course_title if s.course_title else s.source_filename }}</span>
       <span class="recent-meta">
         {% if s.status == "generated" %}<span class="badge success">Calendar created</span>{% else %}<span class="badge plain">Not scheduled yet</span>{% endif %}
         <span class="mono">{{ s.talk_count }} talk{{ '' if s.talk_count == 1 else 's' }}</span>
         {% if s.status == "generated" %}<span class="mono">{{ s.prepared_count }} guide{{ '' if s.prepared_count == 1 else 's' }}</span>{% endif %}
+        {% if s.preparing_count %}<span class="mono">{{ s.preparing_count }} in progress</span>{% endif %}
+        {% if s.failed_count %}<span class="mono">{{ s.failed_count }} failed</span>{% endif %}
       </span>
     </a></li>
     {% endfor %}
@@ -181,17 +183,17 @@
     }
 
     xhr.addEventListener("load", function () {
-      // NOTE: XHR auto-follows the 303 redirect, so the final status is 200
-      // with the confirm page HTML — success/failure is detected by content.
+      // XHR auto-follows the 303 redirect, so a success ends at 200 with the confirm
+      // page HTML while failures keep their 4xx/5xx status and error page.
       bar.classList.remove("indeterminate");
       var doc = new DOMParser().parseFromString(xhr.responseText, "text/html");
       var msg = doc.querySelector(".error");
-      if (msg) {
+      if (xhr.status >= 400 || msg) {
         hide();
         btn.disabled = false;
-        showError(msg.textContent.trim());
+        showError(msg ? msg.textContent.trim()
+                      : "The schedule could not be parsed. Try again.");
       } else {
-        // success: the browser already followed the redirect; go to final URL
         window.location.href = xhr.responseURL || "/history";
       }
     });

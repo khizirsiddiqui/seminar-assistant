@@ -18,7 +18,7 @@ Inside `preparation/`:
 
 | Path | Contents |
 |---|---|
-| `<row>.state.json` | Generation state: `status`, `section_titles`, `section_done`, `completed_requests`, `total_requests`, `error`. |
+| `<row>.state.json` | Generation state: `status`, `run_id`, `interrupted`, `phase`, `section_titles`, `section_done`, `completed_requests`, `total_requests`, `error`. |
 | `<row>.sections/<i>.json` | One file per generated section, index-named and safe for concurrent writers. |
 | `<row>.json` | The final preparation guide, written when generation completes. |
 | `<row>.paper.txt` | Persisted paper text, reused as chat context. |
@@ -26,7 +26,7 @@ Inside `preparation/`:
 
 ## Write safety
 
-JSON writes use a temp-file-then-replace atomic pattern (`storage._write_json`): the payload is written to a sibling `.tmp` file and then `Path.replace`d over the target, so a crash cannot leave a half-written JSON document. `meta.json` and `raw.txt` are written directly on session creation. Same-file state writes are serialized by the per-`(sid, row)` preparation lock.
+All writes use a temp-file-then-replace atomic pattern (`storage._write_json` for JSON, `storage._write_text` for text): the payload is written to a sibling `.tmp` file and then `Path.replace`d over the target, so a crash cannot leave a half-written document. `selected.json` is the stage marker for "calendar generated", so the ICS is written before it. Same-file state writes are serialized by the per-`(sid, row)` preparation lock.
 
 Deleting a session removes the whole directory (`storage.delete_session`), which is why the history page can cleanly drop sessions.
 

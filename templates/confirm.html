@@ -85,6 +85,10 @@
   });
   boxes.forEach(function (b) { b.addEventListener("change", update); });
   update();
+  // A double submit would post the same selection twice; lock the button instead.
+  document.querySelector('form[action^="/generate/"]').addEventListener("submit", function () {
+    btn.disabled = true;
+  });
 })();
 </script>
 {% endblock %}

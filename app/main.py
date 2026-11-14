@@ -15,10 +15,13 @@ from fastapi.responses import JSONResponse, RedirectResponse, Response
 from fastapi.templating import Jinja2Templates
 
 from app import arxiv, llm, storage
+from app import state as sm
 from app.config import (
+    LOCKED_SOURCES,
     SETTING_FIELDS,
     get_settings,
     load_saved_settings,
+    locked_fields,
     setting_sources,
     update_saved_settings,
 )
@@ -55,21 +58,9 @@ def render_markdown(text: str) -> str:
 
 templates.env.filters["markdown"] = render_markdown
 
-_active_generations: dict[tuple[str, int], bool] = {}
-_active_generations_lock = threading.Lock()
-_preparation_state_locks: dict[tuple[str, int], threading.Lock] = {}
-
 LINK_TEXT_LIMIT = 20_000
 MAX_CHAT_LINKS = 5
 MAX_CHAT_MESSAGE_CHARS = 4_000
-
-_chat_locks: dict[tuple[str, int], threading.Lock] = {}
-_chat_locks_guard = threading.Lock()
-
-
-def _chat_lock(sid: str, row_index: int) -> threading.Lock:
-    with _chat_locks_guard:
-        return _chat_locks.setdefault((sid, row_index), threading.Lock())
 
 
 class _ChatContextError(Exception):
@@ -187,8 +178,10 @@ async def generate(request: Request, sid: str,
                                 end_time=end_time, course_title=course_title.strip())
     ics_text = build_calendar(selected, venue=venue.strip(), start_time=start_time,
                               end_time=end_time, course_title=course_title.strip())
-    storage.save_selection(sid, selected)
+    # selected.json is the stage marker for "calendar generated", so write the
+    # calendar first: the marker must never appear before the ics is durable.
     storage.save_ics(sid, ics_text)
+    storage.save_selection(sid, selected)
     return RedirectResponse(f"/session/{sid}", status_code=303)
 
 
@@ -232,75 +225,55 @@ def _source_from_paper(paper: dict) -> dict:
     }
 
 
-def _completed_requests(section_done: list[bool], ai_count: int) -> int:
-    """Titles request, plus each finished AI section, plus the closing request."""
-    return 1 + sum(section_done[:ai_count]) + (1 if all(section_done[ai_count:]) else 0)
-
-
-def _new_preparation_state(query: str) -> dict:
-    return {
-        "status": "running",
-        "arxiv_query": query,
-        "source": {},
-        "section_titles": [],
-        "section_done": [],
-        "completed_requests": 0,
-        "total_requests": 0,
-        "short_briefing": "",
-        "prerequisites": "",
-        "tokens": {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0, "cached_tokens": 0},
-        "duration_seconds": 0,
-    }
-
-
-def _start_preparation_thread(sid: str, row_index: int, query: str, row: dict) -> None:
-    key = (sid, row_index)
-    with _active_generations_lock:
-        if _active_generations.get(key):
-            return
-        _active_generations[key] = True
-        _preparation_state_locks.setdefault(key, threading.Lock())
-    threading.Thread(target=_run_preparation, args=(sid, row_index, query, row),
+def _start_preparation_thread(sid: str, row_index: int, query: str, row: dict,
+                              run_id: str) -> None:
+    threading.Thread(target=_run_preparation, args=(sid, row_index, query, row, run_id),
                      daemon=True).start()
 
 
 def _generate_one_section(sid: str, row_index: int, paper: dict, section: dict,
-                          idx: int, usage_callback, mark_done) -> None:
-    """Generate and persist one AI preparation section in a worker thread."""
+                          idx: int, usage_callback, save_section) -> None:
+    """Generate one AI preparation section in a worker thread.
+
+    The section file and its ``section_done`` flag are written together by
+    ``save_section`` under the per-guide lock, so a reader never sees a saved section
+    without its flag (or a flag without its section)."""
     title = section["title"]
+    state_lock = sm.lock_for(sid, row_index)
     try:
         llm.set_usage_callback(usage_callback)
-        state = storage.load_generation_state(sid, row_index)
-        if state and state.get("status") == "paused":
+        with state_lock:
+            current = storage.load_generation_state(sid, row_index)
+        if sm.status_of(current) is sm.GenerationStatus.PAUSED:
             return
         content = llm.generate_preparation_section_content(paper, title, section.get("other_titles"))
-        storage.save_section(sid, row_index, idx, {"title": title, "content": content})
-        mark_done(idx)
+        save_section(idx, {"title": title, "content": content})
     finally:
         llm.clear_usage_callback()
 
 
 def _generate_closing(sid: str, row_index: int, paper: dict, section_titles: list[str],
-                      usage_callback, mark_closing_done) -> None:
+                      usage_callback, save_closing) -> None:
     """Generate the fixed sections and the executive briefing with a single request."""
     ai_count = len(section_titles)
+    state_lock = sm.lock_for(sid, row_index)
     try:
         llm.set_usage_callback(usage_callback)
-        state = storage.load_generation_state(sid, row_index)
-        if state and state.get("status") == "paused":
+        with state_lock:
+            current = storage.load_generation_state(sid, row_index)
+        if sm.status_of(current) is sm.GenerationStatus.PAUSED:
             return
         closing = llm.generate_preparation_closing(paper, section_titles)
-        for offset, (title, key) in enumerate(zip(llm.FIXED_SECTION_TITLES, ("questions", "take_away"))):
-            storage.save_section(sid, row_index, ai_count + offset,
-                                 {"title": title, "content": closing[key]})
-        mark_closing_done(closing["short_briefing"], closing["prerequisites"])
+        sections = [{"title": title, "content": closing[key]}
+                    for title, key in zip(llm.FIXED_SECTION_TITLES, ("questions", "take_away"))]
+        save_closing(sections, closing["short_briefing"], closing["prerequisites"])
     finally:
         llm.clear_usage_callback()
 
 
-def _run_preparation(sid: str, row_index: int, query: str, row: dict) -> None:
-    key = (sid, row_index)
-    state_lock = _preparation_state_locks[key]
+def _run_preparation(sid: str, row_index: int, query: str, row: dict,
+                     run_id: str) -> None:
+    state_lock = sm.lock_for(sid, row_index)
     started = time.monotonic()
     tokens = {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0, "cached_tokens": 0}
     tokens_lock = threading.Lock()
@@ -345,9 +318,11 @@ def _run_preparation(sid: str, row_index: int, query: str, row: dict) -> None:
             paper = arxiv.find_paper(query, title=row["paper"], presenter=row["student"])
             if paper is None:
                 with state_lock:
-                    state = storage.load_generation_state(sid, row_index) or _new_preparation_state(query)
-                    state["status"] = "error"
-                    state["error"] = "No confident arXiv match was found. Paste an arXiv URL or ID and try again."
+                    state = (storage.load_generation_state(sid, row_index)
+                             or sm.new_preparation_state(query))
+                    state = sm.mark_failed(
+                        state,
+                        "No confident arXiv match was found. Paste an arXiv URL or ID and try again.")
                     storage.save_generation_state(sid, row_index, state)
                 return
             paper = arxiv.extract_paper(paper)
@@ -360,43 +335,54 @@ def _run_preparation(sid: str, row_index: int, query: str, row: dict) -> None:
         if state is None:
             storage.clear_preparation(sid, row_index)
             storage.clear_sections(sid, row_index)
-            state = _new_preparation_state(query)
+            state = sm.new_preparation_state(query)
 
         with state_lock:
             state = storage.load_generation_state(sid, row_index) or state
             state["arxiv_query"] = query
             state["source"] = source
-            state["status"] = "running" if state.get("status") == "running" else state.get("status", "running")
-            if state.get("status") not in ("running", "paused"):
+            if sm.status_of(state) is sm.GenerationStatus.PAUSED:
+                state["status"] = sm.GenerationStatus.PAUSED.value
+            else:
+                state["status"] = sm.GenerationStatus.RUNNING.value
+            if sm.status_of(state) not in (sm.GenerationStatus.RUNNING,
+                                           sm.GenerationStatus.PAUSED):
                 return
             state["tokens"] = dict(tokens)
             state["duration_seconds"] = time.monotonic() - started
             storage.save_generation_state(sid, row_index, state)
 
         state = storage.load_generation_state(sid, row_index) or state
-        if state["status"] == "paused":
+        if sm.status_of(state) is sm.GenerationStatus.PAUSED:
             return
 
         if not state.get("section_titles"):
+            sm.set_phase(sid, row_index, sm.GenerationPhase.TITLES)
             section_titles = llm.generate_preparation_section_titles(paper)
             with state_lock:
-                persisted = storage.load_generation_state(sid, row_index) or state
-                state["status"] = "paused" if persisted.get("status") == "paused" else "running"
-                state["section_titles"] = section_titles
-                state["completed_requests"] = state.get("completed_requests", 0) + 1
-                storage.save_generation_state(sid, row_index, state)
+                persisted = storage.load_generation_state(sid, row_index) \
+                    or sm.new_preparation_state(query)
+                persisted["status"] = (
+                    sm.GenerationStatus.PAUSED.value
+                    if sm.status_of(persisted) is sm.GenerationStatus.PAUSED
+                    else sm.GenerationStatus.RUNNING.value)
+                persisted["section_titles"] = section_titles
+                persisted["completed_requests"] = persisted.get("completed_requests", 0) + 1
+                storage.save_generation_state(sid, row_index, persisted)
+                state = persisted
         else:
             section_titles = state["section_titles"]
 
+        sm.set_phase(sid, row_index, sm.GenerationPhase.SECTIONS)
         with state_lock:
             state = storage.load_generation_state(sid, row_index) or state
             state["total_requests"] = 1 + len(section_titles) + 1
-            if state["status"] != "paused":
-                state["status"] = "running"
+            if sm.status_of(state) is not sm.GenerationStatus.PAUSED:
+                state["status"] = sm.GenerationStatus.RUNNING.value
             state["tokens"] = dict(tokens)
             state["duration_seconds"] = time.monotonic() - started
             storage.save_generation_state(sid, row_index, state)
-        if state["status"] == "paused":
+        if sm.status_of(state) is sm.GenerationStatus.PAUSED:
             return
 
         ai_count = len(section_titles)
@@ -405,47 +391,36 @@ def _run_preparation(sid: str, row_index: int, query: str, row: dict) -> None:
 
         with state_lock:
             state = storage.load_generation_state(sid, row_index) or state
-            if "section_done" not in state:
-                if "completed_sections" in state:
-                    state["section_done"] = [
-                        i < state["completed_sections"] for i in range(section_count)
-                    ]
-                else:
-                    state["section_done"] = [False] * section_count
-            if len(state["section_done"]) != section_count:
-                done = state["section_done"]
-                state["section_done"] = (done + [False] * section_count)[:section_count]
-            state.pop("completed_sections", None)
+            sm.normalize_section_done(state, section_count)
             state["tokens"] = dict(tokens)
             state["duration_seconds"] = time.monotonic() - started
             storage.save_generation_state(sid, row_index, state)
 
-        def _mark_section_done(idx):
+        def _save_section(idx, section):
             with state_lock:
-                state = storage.load_generation_state(sid, row_index) or _new_preparation_state(query)
-                done = state.setdefault("section_done", [False] * section_count)
-                if len(done) != section_count:
-                    done = (done + [False] * section_count)[:section_count]
-                    state["section_done"] = done
-                state["section_done"][idx] = True
-                state["completed_requests"] = _completed_requests(state["section_done"], ai_count)
+                state = storage.load_generation_state(sid, row_index) \
+                    or sm.new_preparation_state(query)
+                storage.save_section(sid, row_index, idx, section)
+                done = sm.normalize_section_done(state, section_count)
+                done[idx] = True
+                state["completed_requests"] = sm.completed_requests(done, ai_count)
                 with tokens_lock:
                     state["tokens"] = dict(tokens)
                 state["duration_seconds"] = time.monotonic() - started
                 storage.save_generation_state(sid, row_index, state)
 
-        def _mark_closing_done(short_briefing, prerequisites):
+        def _save_closing(sections, short_briefing, prerequisites):
             with state_lock:
-                state = storage.load_generation_state(sid, row_index) or _new_preparation_state(query)
-                done = state.setdefault("section_done", [False] * section_count)
-                if len(done) != section_count:
-                    done = (done + [False] * section_count)[:section_count]
-                    state["section_done"] = done
+                state = storage.load_generation_state(sid, row_index) \
+                    or sm.new_preparation_state(query)
+                for offset, section in enumerate(sections):
+                    storage.save_section(sid, row_index, ai_count + offset, section)
+                done = sm.normalize_section_done(state, section_count)
                 for i in range(ai_count, section_count):
                     done[i] = True
                 state["short_briefing"] = short_briefing
                 state["prerequisites"] = prerequisites
-                state["completed_requests"] = _completed_requests(done, ai_count)
+                state["completed_requests"] = sm.completed_requests(done, ai_count)
                 with tokens_lock:
                     state["tokens"] = dict(tokens)
                 state["duration_seconds"] = time.monotonic() - started
@@ -459,15 +434,16 @@ def _run_preparation(sid: str, row_index: int, query: str, row: dict) -> None:
                 section = {"title": title,
                            "other_titles": [t for t in all_titles if t != title]}
                 futures.append(pool.submit(_generate_one_section, sid, row_index, paper, section,
-                                           idx, _on_usage, _mark_section_done))
+                                           idx, _on_usage, _save_section))
             if not (all(state["section_done"][ai_count:]) and state.get("short_briefing")):
                 futures.append(pool.submit(_generate_closing, sid, row_index, paper, section_titles,
-                                           _on_usage, _mark_closing_done))
+                                           _on_usage, _save_closing))
             for future in futures:
                 future.result()
 
+        sm.set_phase(sid, row_index, sm.GenerationPhase.FINISHING)
         state = storage.load_generation_state(sid, row_index) or state
-        if state["status"] == "paused":
+        if sm.status_of(state) is sm.GenerationStatus.PAUSED:
             return
 
         record = {
@@ -482,23 +458,27 @@ def _run_preparation(sid: str, row_index: int, query: str, row: dict) -> None:
         storage.save_preparation(sid, row_index, record)
         with state_lock:
             state = storage.load_generation_state(sid, row_index) or state
-            state["status"] = "complete"
             state["tokens"] = dict(tokens)
             state["duration_seconds"] = time.monotonic() - started
+            # A pause that landed between the unlocked check and this write must win:
+            # finishing the work must not overwrite the user's pause.
+            if sm.status_of(state) is sm.GenerationStatus.PAUSED:
+                storage.save_generation_state(sid, row_index, state)
+                return
+            state = sm.mark_complete(state)
             storage.save_generation_state(sid, row_index, state)
     except Exception as e:
         logger.exception("preparation generation failed for %s/%s", sid, row_index)
         with state_lock:
-            state = storage.load_generation_state(sid, row_index) or _new_preparation_state(query)
-            state["status"] = "error"
-            state["error"] = str(e)
+            state = (storage.load_generation_state(sid, row_index)
+                     or sm.new_preparation_state(query))
+            state = sm.mark_failed(state, str(e))
             state["tokens"] = dict(tokens)
             state["duration_seconds"] = time.monotonic() - started
             storage.save_generation_state(sid, row_index, state)
     finally:
         llm.clear_usage_callback()
-        with _active_generations_lock:
-            _active_generations[key] = False
+        sm.finish_run(sid, row_index, run_id)
 
 
 async def _prepare_start(request: Request, sid: str, row_index: int,
@@ -509,34 +489,18 @@ async def _prepare_start(request: Request, sid: str, row_index: int,
             request=request, name="error.html", status_code=404,
             context={"message": error})
     query = arxiv_query.strip() or (row.get("paper_url") or "").strip() or row["paper"]
-    state = storage.load_generation_state(sid, row_index)
-    if state is None or state.get("status") not in ("running", "paused"):
-        storage.clear_preparation(sid, row_index)
-        storage.clear_sections(sid, row_index)
-        storage.clear_chat(sid, row_index)
-        storage.clear_paper_text(sid, row_index)
-        state = _new_preparation_state(query)
-        storage.save_generation_state(sid, row_index, state)
-    _start_preparation_thread(sid, row_index, query, row)
+    sm.reconcile(sid, row_index)
+    try:
+        run_id = sm.begin_generation(sid, row_index, query)
+    except sm.InvalidTransition as exc:
+        return await _prepare_response(request, sid, row_index, status_code=409,
+                                       error=str(exc))
+    if run_id is None:
+        return await _prepare_response(
+            request, sid, row_index, status_code=409,
+            error="This guide is already generating. Wait for it to finish.")
+    _start_preparation_thread(sid, row_index, query, row, run_id)
     return RedirectResponse(f"/prepare/{sid}/{row_index}", status_code=303)
-
-
-def _preparation_view(sid: str, row_index: int) -> tuple[dict | None, list[dict], dict | None]:
-    """Persisted generation state, sections, and the preparation record (synthesised from
-    the state when the final record is missing but sections exist)."""
-    state = storage.load_generation_state(sid, row_index)
-    sections = storage.load_sections(sid, row_index)
-    preparation = storage.load_preparation(sid, row_index)
-    if preparation is None and state and sections:
-        preparation = {
-            "source": state.get("source") or {},
-            "short_briefing": state.get("short_briefing", ""),
-            "prerequisites": state.get("prerequisites", ""),
-            "sections": sections,
-            "tokens": state.get("tokens", {}),
-            "duration_seconds": state.get("duration_seconds", 0),
-        }
-    return state, sections, preparation
 
 
 def _summary_context(preparation: dict) -> str:
@@ -585,24 +549,20 @@ def _build_chat_context(sid: str, row_index: int, preparation: dict | None,
 
 
 async def _prepare_response(request: Request, sid: str, row_index: int,
-                             status_code: int = 200) -> Response:
-    rows, row, error = await _load_prepare_row(sid, row_index)
-    if error is not None:
+                             status_code: int = 200,
+                             error: str | None = None) -> Response:
+    rows, row, load_error = await _load_prepare_row(sid, row_index)
+    if load_error is not None:
         return templates.TemplateResponse(
             request=request, name="error.html", status_code=404,
-            context={"message": error})
-    state, sections, preparation = _preparation_view(sid, row_index)
-    section_titles = state.get("section_titles", []) if state else []
-    generation_error = state.get("error") if state and state.get("status") == "error" else None
+            context={"message": load_error})
+    view = sm.prepare_view(sid, row_index)
     return templates.TemplateResponse(request=request, name="prepare.html",
                                       status_code=status_code,
-                                      context={"sid": sid, "row": row,
+                                      context={**view, "request": request,
+                                               "sid": sid, "row": row,
                                                "row_index": row_index,
-                                               "preparation": preparation,
-                                               "sections": sections,
-                                               "section_titles": section_titles,
-                                               "state": state,
-                                               "generation_error": generation_error})
+                                               "error": error})
 
 
 @app.get("/prepare/{sid}/{row_index}")
@@ -615,17 +575,7 @@ async def prepare_status(sid: str, row_index: int):
     _, _, error = await _load_prepare_row(sid, row_index)
     if error is not None:
         return JSONResponse({"error": error}, status_code=404)
-    state = storage.load_generation_state(sid, row_index) or {}
-    done = sum(1 for flag in state.get("section_done", []) if flag)
-    status = state.get("status")
-    return {
-        "status": status,
-        "active": status in ("running", "paused"),
-        "completed_requests": state.get("completed_requests", 0),
-        "total_requests": state.get("total_requests", 0),
-        # Changes whenever the rendered page would change, so the client only refetches then.
-        "version": f"{status}:{state.get('completed_requests', 0)}:{state.get('total_requests', 0)}:{done}:{len(state.get('section_titles', []))}",
-    }
+    return sm.status_payload(sid, row_index)
 
 
 @app.post("/prepare/{sid}/{row_index}/generate")
@@ -647,18 +597,11 @@ async def prepare_clear(request: Request, sid: str, row_index: int):
         return templates.TemplateResponse(
             request=request, name="error.html", status_code=404,
             context={"message": error})
-    key = (sid, row_index)
-    with _active_generations_lock:
-        state_lock = _preparation_state_locks.setdefault(key, threading.Lock())
-    with state_lock:
-        state = storage.load_generation_state(sid, row_index)
-        if state and state.get("status") in ("running", "paused"):
-            return await _prepare_response(request, sid, row_index, status_code=409)
-        storage.clear_preparation(sid, row_index)
-        storage.clear_sections(sid, row_index)
-        storage.clear_generation_state(sid, row_index)
-        storage.clear_chat(sid, row_index)
-        storage.clear_paper_text(sid, row_index)
+    try:
+        sm.clear(sid, row_index)
+    except sm.InvalidTransition as exc:
+        return await _prepare_response(request, sid, row_index, status_code=409,
+                                       error=str(exc))
     return RedirectResponse(f"/prepare/{sid}/{row_index}", status_code=303)
 
 
@@ -669,13 +612,11 @@ async def prepare_pause(request: Request, sid: str, row_index: int):
         return templates.TemplateResponse(
             request=request, name="error.html", status_code=404,
             context={"message": error})
-    key = (sid, row_index)
-    with _active_generations_lock:
-        state_lock = _preparation_state_locks.setdefault(key, threading.Lock())
-    with state_lock:
-        paused = storage.pause_generation(sid, row_index)
-    if not paused:
-        return await _prepare_response(request, sid, row_index, status_code=409)
+    try:
+        sm.pause(sid, row_index)
+    except sm.InvalidTransition as exc:
+        return await _prepare_response(request, sid, row_index, status_code=409,
+                                       error=str(exc))
     return RedirectResponse(f"/prepare/{sid}/{row_index}", status_code=303)
 
 
@@ -686,15 +627,18 @@ async def prepare_resume(request: Request, sid: str, row_index: int):
         return templates.TemplateResponse(
             request=request, name="error.html", status_code=404,
             context={"message": error})
-    key = (sid, row_index)
-    with _active_generations_lock:
-        state_lock = _preparation_state_locks.setdefault(key, threading.Lock())
-    with state_lock:
-        resumed = storage.resume_generation(sid, row_index)
-    if not resumed:
-        return await _prepare_response(request, sid, row_index, status_code=409)
-    query = storage.load_generation_state(sid, row_index)["arxiv_query"] or row["paper"]
-    _start_preparation_thread(sid, row_index, query, row)
+    try:
+        state = sm.resume(sid, row_index)
+    except sm.InvalidTransition as exc:
+        return await _prepare_response(request, sid, row_index, status_code=409,
+                                       error=str(exc))
+    run_id = sm.claim_run(sid, row_index)
+    if run_id is None:
+        return await _prepare_response(
+            request, sid, row_index, status_code=409,
+            error="This guide is already generating. Wait for it to finish.")
+    query = state.get("arxiv_query") or row["paper"]
+    _start_preparation_thread(sid, row_index, query, row, run_id)
     return RedirectResponse(f"/prepare/{sid}/{row_index}", status_code=303)
 
 
@@ -703,7 +647,8 @@ async def chat_get(sid: str, row_index: int):
     _, _, error = await _load_prepare_row(sid, row_index)
     if error is not None:
         return JSONResponse({"error": error}, status_code=404)
-    _, _, preparation = _preparation_view(sid, row_index)
+    view = sm.prepare_view(sid, row_index)
+    preparation = view["preparation"]
     chat = storage.load_chat(sid, row_index)
     return {
         "messages": _chat_messages_json(chat["messages"]),
@@ -731,10 +676,10 @@ async def chat_post(request: Request, sid: str, row_index: int):
         return JSONResponse({"error": "That question is too long (4,000 characters max)."},
                             status_code=422)
 
-    lock = _chat_lock(sid, row_index)
+    lock = sm.chat_lock_for(sid, row_index)
     with lock:
         stored_links = list(storage.load_chat(sid, row_index)["links"])
-    _, _, preparation = _preparation_view(sid, row_index)
+    preparation = sm.prepare_view(sid, row_index)["preparation"]
     try:
         context = _build_chat_context(sid, row_index, preparation,
                                       use_paper, use_summary, link_urls, stored_links)
@@ -780,7 +725,7 @@ async def chat_link_add(request: Request, sid: str, row_index: int):
     if not re.match(r"^https?://", url, re.IGNORECASE):
         return JSONResponse({"error": "Enter a full http(s) link."}, status_code=422)
 
-    lock = _chat_lock(sid, row_index)
+    lock = sm.chat_lock_for(sid, row_index)
     with lock:
         links = storage.load_chat(sid, row_index)["links"]
         if any(link.get("url") == url for link in links):
@@ -799,8 +744,13 @@ async def chat_link_add(request: Request, sid: str, row_index: int):
 
     with lock:
         chat = storage.load_chat(sid, row_index)
+        # Re-check both limits: the fetch above is slow, so another request may have
+        # added links in the meantime.
         if any(link.get("url") == url for link in chat["links"]):
             return JSONResponse({"error": "This link is already added."}, status_code=409)
+        if len(chat["links"]) >= MAX_CHAT_LINKS:
+            return JSONResponse({"error": f"You can add at most {MAX_CHAT_LINKS} links."},
+                                status_code=409)
         chat["links"].append({"url": url, "title": urlparse(url).netloc or url,
                               "text": text[:LINK_TEXT_LIMIT],
                               "truncated": len(text) > LINK_TEXT_LIMIT})
@@ -817,7 +767,7 @@ async def chat_link_remove(request: Request, sid: str, row_index: int):
 
     form = await request.form()
     url = str(form.get("url") or "").strip()
-    lock = _chat_lock(sid, row_index)
+    lock = sm.chat_lock_for(sid, row_index)
     with lock:
         chat = storage.load_chat(sid, row_index)
         remaining = [link for link in chat["links"] if link.get("url") != url]
@@ -833,7 +783,7 @@ async def chat_clear(sid: str, row_index: int):
     _, _, error = await _load_prepare_row(sid, row_index)
     if error is not None:
         return JSONResponse({"error": error}, status_code=404)
-    lock = _chat_lock(sid, row_index)
+    lock = sm.chat_lock_for(sid, row_index)
     with lock:
         chat = storage.load_chat(sid, row_index)
         chat["messages"] = []
@@ -842,48 +792,8 @@ async def chat_clear(sid: str, row_index: int):
 
 
 def _session_summaries() -> list[dict]:
-    """Session metas with status, talk/guide counts and date range, upcoming first then past newest first."""
-    now = datetime.now()
-    summaries = []
-    for sid in storage.list_sessions():
-        try:
-            meta = storage.get_session(sid)
-        except FileNotFoundError:
-            continue
-        generated = storage.has_selection(sid)
-        try:
-            rows = storage.load_selection(sid) if generated else storage.load_parsed(sid)
-        except FileNotFoundError:
-            rows = []
-        dates = sorted(r["date"] for r in rows if r.get("date"))
-        start_time = meta.get("start_time") or "00:00"
-        end_time = meta.get("end_time") or start_time
-        upcoming_dts = []
-        for d in dates:
-            start_dt = datetime.strptime(f"{d}T{start_time}", "%Y-%m-%dT%H:%M")
-            end_dt = datetime.strptime(f"{d}T{end_time}", "%Y-%m-%dT%H:%M")
-            if start_dt.date() > now.date() or (
-                    start_dt.date() == now.date() and end_dt > now):
-                upcoming_dts.append(start_dt)
-        meta["next_date"] = (
-            min(d.date().isoformat() for d in upcoming_dts) if upcoming_dts else None
-        )
-        meta["next_at"] = (
-            min(upcoming_dts).isoformat(timespec="minutes") if upcoming_dts else None
-        )
-        meta["status"] = "generated" if generated else "parsed"
-        meta["talk_count"] = len(rows)
-        meta["first_date"] = dates[0] if dates else None
-        meta["last_date"] = dates[-1] if dates else None
-        meta["prepared_count"] = (
-            sum(1 for i in range(len(rows)) if storage.load_preparation(sid, i) is not None)
-            if generated else 0)
-        summaries.append(meta)
-    upcoming = sorted((m for m in summaries if m["next_at"]),
-                      key=lambda m: (m["next_at"], m.get("created_at", "")))
-    past = sorted((m for m in summaries if not m["next_at"]),
-                  key=lambda m: m.get("created_at", ""), reverse=True)
-    return upcoming + past
+    """Session metas with stage, talk/guide counts and date range, upcoming first."""
+    return sm.session_summaries()
 
 
 @app.get("/history")
@@ -904,16 +814,17 @@ def _settings_context(request: Request, values: dict | None = None,
                       error: str | None = None) -> dict:
     s = get_settings()
     sources = setting_sources()
+    locked = locked_fields()
     effective = {field: getattr(s, field) for field in SETTING_FIELDS}
     for field, value in (values or {}).items():
-        if field in SETTING_FIELDS and sources[field] not in ("environment", ".env"):
+        if field in SETTING_FIELDS and field not in locked:
             effective[field] = value
     effective["llm_api_key"] = ""
     return {
         "request": request,
         "values": effective,
         "sources": sources,
-        "overridden": {field: sources[field] in ("environment", ".env")
+        "overridden": {field: sources[field] in LOCKED_SOURCES
                        for field in SETTING_FIELDS},
         "api_key_masked": _mask_secret(s.llm_api_key),
         "api_key_saved": bool(load_saved_settings().get("llm_api_key")),
@@ -930,12 +841,12 @@ async def settings_page(request: Request):
 @app.post("/settings")
 async def settings_save(request: Request):
     form = await request.form()
-    sources = setting_sources()
+    locked = locked_fields()
     updates = {}
     submitted = {}
     error = None
 
-    if sources["llm_base_url"] not in ("environment", ".env"):
+    if "llm_base_url" not in locked:
         base_url = str(form.get("llm_base_url", "")).strip()
         submitted["llm_base_url"] = base_url
         if not base_url.startswith(("http://", "https://")):
@@ -943,7 +854,7 @@ async def settings_save(request: Request):
         else:
             updates["llm_base_url"] = base_url
 
-    if sources["llm_model"] not in ("environment", ".env"):
+    if "llm_model" not in locked:
         model = str(form.get("llm_model", "")).strip()
         submitted["llm_model"] = model
         if not error and not model:
@@ -951,7 +862,7 @@ async def settings_save(request: Request):
         elif not error:
             updates["llm_model"] = model
 
-    if sources["arxiv_timeout_seconds"] not in ("environment", ".env"):
+    if "arxiv_timeout_seconds" not in locked:
         raw_timeout = str(form.get("arxiv_timeout_seconds", "")).strip()
         submitted["arxiv_timeout_seconds"] = raw_timeout
         if not error:
@@ -966,7 +877,7 @@ async def settings_save(request: Request):
                     error = "arXiv timeout must be a whole number between 1 and 3600."
 
     remove = ()
-    if sources["llm_api_key"] not in ("environment", ".env"):
+    if "llm_api_key" not in locked:
         api_key = str(form.get("llm_api_key", "")).strip()
         if str(form.get("clear_llm_api_key", "")) == "1":
             remove = ("llm_api_key",)
@@ -1027,42 +938,13 @@ async def settings_test_connection(llm_base_url: str = Form(""), llm_api_key: st
 @app.get("/session/{sid}")
 async def session_detail(request: Request, sid: str):
     try:
-        meta = storage.get_session(sid)
+        view = sm.session_view(sid)
     except FileNotFoundError:
         return templates.TemplateResponse(
             request=request, name="error.html", status_code=404,
             context={"message": f"Session {sid} not found."})
-
-    if storage.has_selection(sid):
-        rows = storage.load_selection(sid)
-        status = "generated"
-    else:
-        rows = storage.load_parsed(sid)
-        status = "parsed"
-
-    prepare_statuses = []
-    if status == "generated":
-        for idx, _row in enumerate(rows):
-            state = storage.load_generation_state(sid, idx)
-            if storage.load_preparation(sid, idx) is not None:
-                prepare_statuses.append("generated")
-            elif state and state.get("status") in ("running", "paused"):
-                prepare_statuses.append("fetching")
-            else:
-                prepare_statuses.append("pending")
-
-    today = date.today().isoformat()
-    upcoming = [r["date"] for r in rows if r.get("date", "") >= today]
-    next_date = min(upcoming) if upcoming else None
-    dates = sorted(r["date"] for r in rows if r.get("date"))
     return templates.TemplateResponse(request=request, name="session.html",
-                                      context={"sid": sid, "meta": meta, "rows": rows,
-                                               "status": status,
-                                               "prepare_statuses": prepare_statuses,
-                                               "prepared_count": prepare_statuses.count("generated"),
-                                               "today": today, "next_date": next_date,
-                                               "first_date": dates[0] if dates else None,
-                                               "last_date": dates[-1] if dates else None})
+                                      context={**view, "request": request})
 
 
 async def _edit_form(request: Request, sid: str):
@@ -1129,4 +1011,5 @@ async def delete_session(request: Request, sid: str):
         return templates.TemplateResponse(
             request=request, name="error.html", status_code=404,
             context={"message": f"Session {sid} not found."})
+    sm.forget_session(sid)
     return RedirectResponse("/history", status_code=303)

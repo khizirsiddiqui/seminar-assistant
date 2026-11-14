@@ -112,6 +112,17 @@ def setting_sources() -> dict[str, str]:
     return sources
 
 
+LOCKED_SOURCES = ("environment", ".env")
+
+
+def is_locked(field: str) -> bool:
+    return setting_sources()[field] in LOCKED_SOURCES
+
+
+def locked_fields() -> set[str]:
+    return {field for field in SETTING_FIELDS if is_locked(field)}
+
+
 @lru_cache
 def get_settings() -> Settings:
     return Settings()

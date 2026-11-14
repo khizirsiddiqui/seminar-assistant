@@ -30,7 +30,7 @@
 </div>
 
 {% macro session_item(s) %}
-  <li class="session-item">
+  <li class="session-item" data-session-stage="{{ s.status }}">
     <div>
       <h3><a href="/session/{{ s.id }}">{{ s.course_title if s.course_title else s.source_filename }}</a></h3>
       <div class="session-meta">
@@ -45,6 +45,13 @@
         <div class="meter" role="img" aria-label="{{ s.prepared_count }} of {{ s.talk_count }} guides ready"><span style="width: {{ (s.prepared_count / s.talk_count * 100) | round | int }}%"></span></div>
         <span class="mono">{{ s.prepared_count }}/{{ s.talk_count }} guides</span>
       </div>
+      {% if s.preparing_count or s.failed_count or s.partial_count %}
+      <div class="session-meta" style="margin-top: var(--s2)">
+        {% if s.preparing_count %}<span class="badge info">{{ s.preparing_count }} in progress</span>{% endif %}
+        {% if s.failed_count %}<span class="badge plain">{{ s.failed_count }} failed</span>{% endif %}
+        {% if s.partial_count %}<span class="badge plain">{{ s.partial_count }} partial</span>{% endif %}
+      </div>
+      {% endif %}
       {% endif %}
     </div>
     <div class="session-actions">
