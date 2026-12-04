@@ -312,7 +312,7 @@ def test_interrupted_guide_resumes_to_complete(tmp_path, monkeypatch):
     storage.save_generation_state(sid, 0, {"status": "running", "run_id": "gone"})
     assert sm.prepare_view(sid, 0)["is_interrupted"] is True
     banner = client.get(f"/prepare/{sid}/0").text
-    assert "Generation was interrupted when the server restarted. Resume to continue." in banner
+    assert "Generation was interrupted when the server restarted. Resume to continue" in banner
     assert "Resume AI requests" in banner
 
     _prepare_mocks(monkeypatch, generation=GENERATION)
@@ -347,11 +347,12 @@ def test_session_row_timing_matches_history_for_ended_talk(tmp_path, monkeypatch
     assert sm.session_summaries()[0]["next_at"] is None
 
 
-def test_request_counting_includes_the_claim_map():
-    assert sm.total_requests(3) == 6
-    assert sm.completed_requests([True, False, False, False, False], 3, claims_done=True) == 3
-    assert sm.completed_requests([True, True, True, True, True], 3, claims_done=True) == 6
-    assert sm.new_preparation_state("q")["claims_done"] is False
+def test_request_counting_has_no_claim_map_by_default():
+    # titles + AI sections + closing; the claim map is only built on request
+    assert sm.total_requests(3) == 5
+    assert sm.completed_requests([True, False, False, False, False], 3) == 2
+    assert sm.completed_requests([True, True, True, True, True], 3) == 5
+    assert "claims_done" not in sm.new_preparation_state("q")
 
 
 def test_orphaned_run_reads_as_interrupted_on_list_views(tmp_path, monkeypatch):

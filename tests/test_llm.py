@@ -2,6 +2,7 @@ import json
 import logging
 from types import SimpleNamespace
 
+import httpx
 import openai
 import pytest
 
@@ -208,7 +209,7 @@ def test_preparation_closing_is_one_request_and_includes_other_titles(monkeypatc
 
     class FakeResp:
         choices = [type("C", (), {"message": type("M", (), {"content": json.dumps({
-            "questions": [{"tag": "baseline", "claim_ids": ["C1"], "question": "Why?"}],
+            "questions": "- Why does it work?\n- Where would it fail?",
             "take_away": "The idea.",
             "short_briefing": "A briefing.",
             "prerequisites": "Some background.",
@@ -226,36 +227,37 @@ def test_preparation_closing_is_one_request_and_includes_other_titles(monkeypatc
     paper = {"title": "Test paper", "authors": [], "published": "", "categories": [],
              "abstract": "", "paper_text": "Some paper text."}
 
-    claims = [{"id": "C1", "claim": "A claim.", "artifact": "Table 1", "quote": "Some paper text.",
-               "location": "Intro", "assumptions": []}]
-    closing = llm_mod.generate_preparation_closing(paper, ["Background", "Method"], claims=claims)
+    closing = llm_mod.generate_preparation_closing(paper, ["Background", "Method"])
 
-    assert closing == {"questions": [{"tag": "baseline", "claim_ids": ["C1"], "question": "Why?"}],
+    assert closing == {"questions": "- Why does it work?\n- Where would it fail?",
                        "take_away": "The idea.",
                        "short_briefing": "A briefing.", "prerequisites": "Some background."}
     assert len(captured) == 1
     user = captured[0]["messages"][1]["content"]
     assert "The other sections of this guide are: Background, Method" in user
-    # The claim map follows the task, so the paper prefix stays shared with other calls.
-    assert user.index("Paper text:") < user.index("Task:") < user.index("Claim–evidence map")
+    # Plain questions by default: no claim map, no reviewer discussion in the request.
+    assert "Claim–evidence map" not in user
+    assert "Reviewer discussion" not in user
+    assert "non-specialist could comfortably ask" in user
 
 
 def test_preparation_closing_requires_every_text_field(monkeypatch):
-    class FakeResp:
-        choices = [type("C", (), {"message": type("M", (), {"content": json.dumps({
-            "questions": [{"question": "Why?"}], "take_away": "",
-            "short_briefing": "A briefing."})})})()]
-
-    class FakeCompletions:
-        def create(self, **kwargs):
-            return FakeResp()
-
-    class FakeClient:
-        chat = type("Chat", (), {"completions": FakeCompletions()})()
-
-    monkeypatch.setattr(llm_mod, "_client", lambda: FakeClient())
+    _recording_client(monkeypatch, {"questions": "- Why?", "take_away": "",
+                                    "short_briefing": "A briefing."})
     with pytest.raises(ValueError, match="take_away"):
         llm_mod.generate_preparation_closing({"paper_text": "Some paper text."})
+
+    _recording_client(monkeypatch, {"questions": "", "take_away": "T",
+                                    "short_briefing": "A briefing."})
+    with pytest.raises(ValueError, match="missing questions"):
+        llm_mod.generate_preparation_closing({"paper_text": "Some paper text."})
+
+
+def test_preparation_closing_accepts_a_list_of_question_strings(monkeypatch):
+    _recording_client(monkeypatch, {"questions": ["Why?", " ", "How?"], "take_away": "T",
+                                    "short_briefing": "B"})
+    closing = llm_mod.generate_preparation_closing({"paper_text": "Some paper text."})
+    assert closing["questions"] == "- Why?\n- How?"
 
 
 def test_cached_tokens_are_reported_from_prompt_token_details(monkeypatch):
@@ -318,7 +320,7 @@ def test_preparation_section_content_omits_other_titles_suffix_by_default(monkey
 
 
 def test_describe_error_summarises_transport_and_status_failures():
-    request = object()
+    request = httpx.Request("GET", "https://api.example/v1/models")
     assert llm_mod.describe_error(openai.APITimeoutError(request=request)) == \
         "The API did not respond within 15 seconds."
 
@@ -328,7 +330,7 @@ def test_describe_error_summarises_transport_and_status_failures():
 
     not_found = openai.NotFoundError(
         "Error code: 404",
-        response=SimpleNamespace(status_code=404, headers={}, request=request),
+        response=httpx.Response(404, request=request),
         body={"error": {}})
     assert llm_mod.describe_error(not_found) == \
         "Endpoint not found; check the Base URL (HTTP 404)."
@@ -448,25 +450,29 @@ def test_claim_map_without_claims_raises(monkeypatch):
         llm_mod.generate_claim_map(PAPER)
 
 
-def test_closing_appends_reviews_after_the_task(monkeypatch):
-    captured = _recording_client(monkeypatch, {
-        "questions": [{"question": "Q?"}], "take_away": "T", "short_briefing": "B"})
+def test_critical_questions_append_claims_and_reviews_after_the_task(monkeypatch):
+    raw = {"tag": "baseline", "claim_ids": ["C1"], "question": "Q?"}
+    captured = _recording_client(monkeypatch, {"questions": [raw, "not a dict"]})
     discussion = {"available": True,
                   "reviews": [{"signature": "Reviewer_x", "text": "Weak baselines."}],
                   "author_responses": [{"signature": "Authors", "text": "Added one."}]}
 
-    llm_mod.generate_preparation_closing(PAPER, claims=[{"id": "C1", "claim": "c"}],
-                                         discussion=discussion)
+    result = llm_mod.generate_critical_questions(PAPER, [{"id": "C1", "claim": "c"}],
+                                                 discussion)
 
-    user = captured[0]["messages"][1]["content"]
+    assert result == [raw]
+    messages = captured[0]["messages"]
+    assert messages[0]["content"] == llm_mod.PREPARATION_COMMON_PROMPT
+    user = messages[1]["content"]
+    # The claim map and reviews follow the task, so the paper prefix stays shared.
     assert user.startswith(llm_mod._preparation_user_message(PAPER))
-    assert user.index("Task:") < user.index("Reviewer discussion from OpenReview (with author responses)")
+    assert (user.index("Task:") < user.index("Claim–evidence map")
+            < user.index("Reviewer discussion from OpenReview (with author responses)"))
     assert "[Review by Reviewer_x]\nWeak baselines." in user
     assert "[Author response by Authors]\nAdded one." in user
 
 
-def test_closing_without_structured_questions_raises(monkeypatch):
-    _recording_client(monkeypatch, {"questions": "- a markdown list", "take_away": "T",
-                                    "short_briefing": "B"})
-    with pytest.raises(ValueError, match="missing questions"):
-        llm_mod.generate_preparation_closing(PAPER)
+def test_critical_questions_without_structured_questions_raise(monkeypatch):
+    _recording_client(monkeypatch, {"questions": "- a markdown list"})
+    with pytest.raises(ValueError, match="missing critical questions"):
+        llm_mod.generate_critical_questions(PAPER, [{"id": "C1", "claim": "c"}])

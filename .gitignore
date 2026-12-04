@@ -3,6 +3,7 @@
 data/
 __pycache__/
 .pytest_cache/
+.hypothesis/
 
 # Local-only tooling (not part of the repo)
 eval/

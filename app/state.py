@@ -21,7 +21,9 @@ Generation transition table (the only place these rules live)::
 
 Context-sensitive extras: ``START`` from a paused state is legal only when that pause
 was produced by ``INTERRUPT`` (restart recovery); ``CLEAR`` from such a state is also
-legal. Any other pair raises :class:`InvalidTransition`.
+legal. Any other pair raises :class:`InvalidTransition`. On-request parts
+(``app.parts``) may complete a paused or failed guide once its last missing piece is
+generated and no worker owns it (``main._finish_if_whole``).
 
 Guide status precedence (first match wins)::
 
@@ -35,12 +37,13 @@ Guide status precedence (first match wins)::
 """
 
 import logging
+import re
 import threading
 import uuid
-from datetime import datetime
+from datetime import datetime, timezone
 from enum import Enum
 
-from app import llm, questions, storage
+from app import llm, parts, questions, storage
 
 logger = logging.getLogger("seminar.state")
 
@@ -112,7 +115,7 @@ _FALLBACK_MESSAGES = {
 
 _PHASE_LABELS = {
     GenerationPhase.RESOLVING.value: "Looking up the paper",
-    GenerationPhase.TITLES.value: "Choosing sections and mapping claims",
+    GenerationPhase.TITLES.value: "Choosing sections",
     GenerationPhase.SECTIONS.value: "Writing sections",
     GenerationPhase.FINISHING.value: "Finishing up",
 }
@@ -174,12 +177,10 @@ def new_preparation_state(query: str) -> dict:
         "source": {},
         "section_titles": [],
         "section_done": [],
-        "claims_done": False,
         "completed_requests": 0,
         "total_requests": 0,
         "short_briefing": "",
         "prerequisites": "",
-        "quote_verification": {},
         "tokens": {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0,
                    "cached_tokens": 0},
         "duration_seconds": 0,
@@ -206,17 +207,14 @@ def normalize_section_done(state: dict, section_count: int) -> list[bool]:
     return done
 
 
-def completed_requests(section_done: list[bool], ai_count: int,
-                       claims_done: bool = False) -> int:
-    """Titles request, plus the claim-map request, plus each finished AI section, plus
-    the closing request."""
-    return (1 + (1 if claims_done else 0) + sum(section_done[:ai_count])
-            + (1 if all(section_done[ai_count:]) else 0))
+def completed_requests(section_done: list[bool], ai_count: int) -> int:
+    """Titles request, plus each finished AI section, plus the closing request."""
+    return 1 + sum(section_done[:ai_count]) + (1 if all(section_done[ai_count:]) else 0)
 
 
 def total_requests(ai_count: int) -> int:
-    """Titles + claim map + one request per AI section + closing."""
-    return 1 + 1 + ai_count + 1
+    """Titles + one request per AI section + closing."""
+    return 1 + ai_count + 1
 
 
 def revision(state: dict | None) -> str:
@@ -274,7 +272,14 @@ def mark_failed(state: dict, message: str) -> dict:
 # key -> the run_id that owns it. A resumed run must not lose its claim to the
 # previous thread's ``finish_run``.
 _runs: dict[tuple[str, int], str] = {}
+# guide -> {part key: (run_id, slot)} for live on-request part jobs (``app.parts``).
+# Kept apart from ``_runs`` because ``claim_run`` treats a registered guide whose
+# status is complete as stale. Both registries share ``_runs_guard``.
+_part_runs: dict[tuple[str, int], dict[str, tuple[str, str]]] = {}
 _runs_guard = threading.Lock()
+# Single-flight for rebuilding a guide's inputs (re-fetching the paper text); held
+# during network I/O, so it is separate from ``lock_for``.
+_input_locks: dict[tuple[str, int], threading.Lock] = {}
 _locks: dict[tuple[str, int], threading.Lock] = {}
 _locks_guard = threading.Lock()
 _chat_locks: dict[tuple[str, int], threading.Lock] = {}
@@ -284,6 +289,11 @@ _chat_locks_guard = threading.Lock()
 def lock_for(sid: str, row_index: int) -> threading.Lock:
     with _locks_guard:
         return _locks.setdefault((sid, row_index), threading.Lock())
+
+
+def inputs_lock_for(sid: str, row_index: int) -> threading.Lock:
+    with _locks_guard:
+        return _input_locks.setdefault((sid, row_index), threading.Lock())
 
 
 def chat_lock_for(sid: str, row_index: int) -> threading.Lock:
@@ -302,6 +312,8 @@ def claim_run(sid: str, row_index: int) -> str | None:
     key = (sid, row_index)
     run_id = uuid.uuid4().hex
     with _runs_guard:
+        if _part_runs.get(key):
+            return None
         if key in _runs:
             # The previous worker writes its terminal status just before releasing the
             # claim, so a registration that is already finished is stale, not active.
@@ -331,6 +343,8 @@ def begin_generation(sid: str, row_index: int, query: str) -> str | None:
     claim still precedes every mutation, so a started run always has a worker.
     Returns the ``run_id`` the worker must pass back to :func:`finish_run`, or ``None``
     when another worker already owns the guide."""
+    if parts_active(sid, row_index):
+        raise InvalidTransition(PARTS_BUSY_MESSAGE)
     with lock_for(sid, row_index):
         transition(storage.load_generation_state(sid, row_index), GenerationEvent.START)
     run_id = claim_run(sid, row_index)
@@ -343,6 +357,7 @@ def begin_generation(sid: str, row_index: int, query: str) -> str | None:
             storage.clear_chat(sid, row_index)
             storage.clear_paper_text(sid, row_index)
             storage.clear_claims(sid, row_index)
+            storage.clear_jobs(sid, row_index)
             storage.clear_sources(sid, row_index)
             state = new_preparation_state(query)
             state["run_id"] = run_id
@@ -397,10 +412,14 @@ def pause(sid: str, row_index: int) -> dict:
 
 
 def resume(sid: str, row_index: int) -> dict:
+    if parts_active(sid, row_index):
+        raise InvalidTransition(PARTS_BUSY_MESSAGE)
     return _apply(sid, row_index, GenerationEvent.RESUME)
 
 
 def clear(sid: str, row_index: int) -> None:
+    if parts_active(sid, row_index):
+        raise InvalidTransition(PARTS_BUSY_MESSAGE)
     reconcile(sid, row_index)
     with lock_for(sid, row_index):
         state = storage.load_generation_state(sid, row_index)
@@ -411,7 +430,136 @@ def clear(sid: str, row_index: int) -> None:
         storage.clear_chat(sid, row_index)
         storage.clear_paper_text(sid, row_index)
         storage.clear_claims(sid, row_index)
+        storage.clear_jobs(sid, row_index)
         storage.clear_sources(sid, row_index)
+
+
+# --- on-request parts (``app.parts``) -------------------------------------------
+
+PARTS_BUSY_MESSAGE = "Wait for the parts being generated to finish."
+INTERRUPTED_PART_MESSAGE = "Generating this was interrupted. Try again."
+
+
+class PartStatus(str, Enum):
+    RUNNING = "running"
+    COMPLETE = "complete"
+    ERROR = "error"
+
+
+def running_parts(sid: str, row_index: int) -> dict[str, tuple[str, str]]:
+    """Live part jobs for this guide: ``{key: (run_id, slot)}``."""
+    with _runs_guard:
+        return dict(_part_runs.get((sid, row_index)) or {})
+
+
+def parts_active(sid: str, row_index: int) -> bool:
+    return bool(running_parts(sid, row_index))
+
+
+def _worker_owns_guide(sid: str, row_index: int) -> bool:
+    """A generation worker is live, or the persisted state says one is (``running``).
+    A registered worker whose persisted status is already terminal is only releasing
+    its claim. Call with ``_runs_guard`` held."""
+    persisted = storage.load_generation_state(sid, row_index)
+    if status_of(persisted) is GenerationStatus.RUNNING:
+        return True
+    if (sid, row_index) not in _runs:
+        return False
+    return status_of(persisted) not in (GenerationStatus.COMPLETE, GenerationStatus.ERROR)
+
+
+def begin_part(sid: str, row_index: int, key: str) -> tuple[str, "parts.Part"]:
+    """Register a job for one missing part and mark it ``running``.
+
+    Refuses (``InvalidTransition``, user-facing) when the part is not missing, its
+    inputs cannot be rebuilt, a generation worker owns the guide (a paused one may
+    still be finishing in-flight requests) or a running part holds the same slot.
+    Registration and the ``running`` record are written under ``_runs_guard``, so
+    :func:`reconcile_parts` never sees one without the other. Returns the ``run_id``
+    for :func:`finish_part` and the part."""
+    guide = (sid, row_index)
+    snap = parts.Snapshot.load(sid, row_index)
+    part = parts.find(snap, key)
+    run_id = uuid.uuid4().hex
+    with _runs_guard:
+        running = _part_runs.get(guide) or {}
+        if key in running:
+            raise InvalidTransition("This part is already being generated.")
+        if part is None:
+            if not snap.ai_titles and not snap.sections:
+                raise InvalidTransition("Generate the guide first.")
+            raise InvalidTransition("This part of the guide already exists.")
+        if not snap.inputs_rebuildable:
+            raise InvalidTransition("The paper text for this guide was not saved and its "
+                                    "source is unknown. Regenerate the guide.")
+        if _worker_owns_guide(sid, row_index):
+            raise InvalidTransition("Wait for the current generation to stop first.")
+        if any(slot == part.slot for _, slot in running.values()):
+            raise InvalidTransition("Wait for the related part being generated to finish.")
+        _part_runs.setdefault(guide, {})[key] = (run_id, part.slot)
+        try:
+            with lock_for(sid, row_index):
+                storage.save_job(sid, row_index, key, {
+                    "status": PartStatus.RUNNING.value,
+                    "started_at": datetime.now(timezone.utc).isoformat(),
+                })
+        except Exception:
+            _part_runs[guide].pop(key, None)
+            raise
+    return run_id, part
+
+
+def finish_part(sid: str, row_index: int, key: str, run_id: str) -> None:
+    guide = (sid, row_index)
+    with _runs_guard:
+        running = _part_runs.get(guide) or {}
+        if running.get(key, (None,))[0] == run_id:
+            running.pop(key, None)
+        if not running:
+            _part_runs.pop(guide, None)
+
+
+def reconcile_parts(sid: str, row_index: int) -> dict[str, dict]:
+    """Every part job record; one left ``running`` with no live job (a restart) turns
+    into a retryable error. Holds ``_runs_guard`` then ``lock_for`` so the registry and
+    the records are read together."""
+    with _runs_guard:
+        live = _part_runs.get((sid, row_index)) or {}
+        with lock_for(sid, row_index):
+            jobs = storage.load_jobs(sid, row_index)
+            for key, record in jobs.items():
+                if record.get("status") == PartStatus.RUNNING.value and key not in live:
+                    record["status"] = PartStatus.ERROR.value
+                    record["error"] = INTERRUPTED_PART_MESSAGE
+                    storage.save_job(sid, row_index, key, record)
+    return jobs
+
+
+def parts_view(sid: str, row_index: int, jobs: dict[str, dict] | None = None) -> dict:
+    """What the guide page shows for missing parts: per key the part, its job status
+    (``running`` / ``error`` / ``None``) and whether it can start now."""
+    if jobs is None:
+        jobs = reconcile_parts(sid, row_index)
+    snap = parts.Snapshot.load(sid, row_index)
+    running = running_parts(sid, row_index)
+    worker_live = (run_active(sid, row_index)
+                   or status_of(snap.state) is GenerationStatus.RUNNING)
+    busy_slots = {slot for _, slot in running.values()}
+    items = {}
+    for part in parts.missing_parts(snap):
+        job = jobs.get(part.key) or {}
+        status = job.get("status")
+        status = status if status in (PartStatus.RUNNING.value, PartStatus.ERROR.value) else None
+        items[part.key] = {
+            "part": part,
+            "status": status,
+            "error": job.get("error") if status == PartStatus.ERROR.value else None,
+            "can_start": (status != PartStatus.RUNNING.value and not worker_live
+                          and snap.inputs_rebuildable and part.slot not in busy_slots),
+            "refetch": not snap.has_paper_text,
+        }
+    return {"items": items, "running": bool(running), "worker_live": worker_live,
+            "buildable": snap.inputs_rebuildable}
 
 
 def set_phase(sid: str, row_index: int, phase: GenerationPhase) -> None:
@@ -427,9 +575,13 @@ def forget_session(sid: str) -> None:
     with _runs_guard:
         for key in [key for key in _runs if key[0] == sid]:
             _runs.pop(key, None)
+        for key in [key for key in _part_runs if key[0] == sid]:
+            _part_runs.pop(key, None)
     with _locks_guard:
         for key in [key for key in _locks if key[0] == sid]:
             _locks.pop(key, None)
+        for key in [key for key in _input_locks if key[0] == sid]:
+            _input_locks.pop(key, None)
     with _chat_locks_guard:
         for key in [key for key in _chat_locks if key[0] == sid]:
             _chat_locks.pop(key, None)
@@ -461,27 +613,68 @@ def guide_status(sid: str, row_index: int) -> GuideStatus:
     return GuideStatus.MISSING
 
 
-def guide_parts(sid: str, row_index: int, guide_sections: list[dict]) -> dict:
+_LIST_ITEM_RE = re.compile(r"^\s{0,3}(?:[-*+]|\d+[.)])\s+\S", re.MULTILINE)
+
+
+def _list_item_count(markdown: str) -> int | None:
+    """Top-level list items in the plain questions, for the contents count."""
+    if not isinstance(markdown, str):
+        return None
+    count = len(_LIST_ITEM_RE.findall(markdown))
+    return count or None
+
+
+def critical_view(sid: str, row_index: int, record: dict | None,
+                  legacy_items: list | None = None) -> dict:
+    """The critical questions block: the cards once they exist.
+
+    ``record`` is the (reconciled) critical job record. ``legacy_items`` are structured
+    questions saved inside the questions section by guides made before critical
+    questions became optional; with no complete record they are shown as the cards.
+    Starting, running and failed jobs are shown through ``parts_view``."""
+    view = {"cards": [], "flagged": False, "hidden": 0, "count": None, "legacy": False,
+            "has_rebuttals": False}
+    items = None
+    if (record or {}).get("status") == PartStatus.COMPLETE.value:
+        items = record.get("items") or []
+        view["has_rebuttals"] = bool(record.get("has_rebuttals"))
+    elif legacy_items:
+        view["legacy"] = True
+        items = legacy_items
+    if items is not None:
+        claims = (storage.load_claims(sid, row_index) or {}).get("claims") or []
+        view.update(questions.cards(items, claims))
+        view["count"] = len(view["cards"]) or None
+    return view
+
+
+def guide_parts(sid: str, row_index: int, guide_sections: list[dict],
+                jobs: dict[str, dict] | None = None) -> dict:
     """Split a guide into what the reader needs first and what they read up on.
 
-    ``questions`` is ``None`` until the closing request has written it; otherwise it
-    holds the section and, for guides with structured questions, ``cards`` (see
-    ``questions.cards``). ``reading`` keeps each AI section's 1-based position, which
-    is its ``section-N`` anchor."""
+    ``questions`` is ``None`` until a questions section is saved; otherwise it holds the
+    section, its ``kind`` (``parts.questions_kind``) and its item ``count``. ``legacy``
+    marks a questions section holding structured questions (made before they became
+    optional); those are shown as ``critical`` cards instead. ``reading`` keeps each AI
+    section's 1-based position, which is its ``section-N`` anchor."""
+    if jobs is None:
+        jobs = reconcile_parts(sid, row_index)
     questions_title, takeaway_title = llm.FIXED_SECTION_TITLES
     by_title = {s.get("title"): s for s in guide_sections}
     q_section = by_title.get(questions_title)
     q_view = None
+    legacy_items = None
     if q_section is not None:
-        items = q_section.get("questions")
-        q_view = {"section": q_section, "cards": None, "flagged": False, "hidden": 0}
-        if isinstance(items, list) and items:
-            claims = (storage.load_claims(sid, row_index) or {}).get("claims") or []
-            q_view.update(questions.cards(items, claims))
-        q_view["count"] = len(q_view["cards"]) if q_view["cards"] is not None else None
+        kind = parts.questions_kind(q_section)
+        legacy = kind == "structured"
+        legacy_items = q_section.get("questions") if legacy else None
+        q_view = {"section": q_section, "kind": kind, "legacy": legacy,
+                  "count": _list_item_count(q_section.get("content")) if kind == "plain" else None}
     reading = [(i, s) for i, s in enumerate(guide_sections, start=1)
                if s.get("title") not in llm.FIXED_SECTION_TITLES]
-    return {"questions": q_view, "takeaway": by_title.get(takeaway_title), "reading": reading}
+    return {"questions": q_view, "takeaway": by_title.get(takeaway_title),
+            "critical": critical_view(sid, row_index, jobs.get("critical"), legacy_items),
+            "reading": reading}
 
 
 def prepare_view(sid: str, row_index: int) -> dict:
@@ -523,8 +716,10 @@ def prepare_view(sid: str, row_index: int) -> dict:
         duration = (state or {}).get("duration_seconds")
 
     phase = phase_of(state)
+    jobs = reconcile_parts(sid, row_index)
     return {
-        **guide_parts(sid, row_index, guide_sections),
+        **guide_parts(sid, row_index, guide_sections, jobs),
+        "parts": parts_view(sid, row_index, jobs),
         "state": state,
         "sections": sections,
         "preparation": preparation,
@@ -690,13 +885,20 @@ def status_payload(sid: str, row_index: int) -> dict:
         status is GenerationStatus.PAUSED and not interrupted)
     guide = guide_status(sid, row_index)
     has_content = guide is GuideStatus.COMPLETE or bool(storage.load_sections(sid, row_index))
+    jobs = reconcile_parts(sid, row_index)
+    part_statuses = {key: record.get("status") for key, record in sorted(jobs.items())}
+    parts_running = parts_active(sid, row_index)
     return {
         "status": (state or {}).get("status"),
         "active": active,
+        "parts": part_statuses,
+        "parts_running": parts_running,
         "completed_requests": (state or {}).get("completed_requests", 0),
         "total_requests": (state or {}).get("total_requests", 0),
         # Changes whenever the rendered page would change, so the client only refetches then.
-        "version": revision(state),
+        "version": (f"{revision(state)}|parts:"
+                    + ",".join(f"{key}={status}" for key, status in part_statuses.items())
+                    + f"|{int(parts_running)}"),
         "guide_status": guide.value,
         "error": (state or {}).get("error") if status is GenerationStatus.ERROR else None,
         "interrupted": interrupted,

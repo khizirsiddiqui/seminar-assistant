@@ -8,6 +8,7 @@ openai
 icalendar
 pydantic-settings
 pytest
+hypothesis
 httpx
 markdown
 bleach

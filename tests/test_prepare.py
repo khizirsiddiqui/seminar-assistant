@@ -70,7 +70,7 @@ def _paper_with_text(paper=None):
 
 def _prepare_mocks(monkeypatch, generation=None, discussion=None):
     calls = {"find": [], "extract": [], "generate": 0, "claims": 0, "openreview": [],
-             "closing": []}
+             "closing": [], "critical": [], "plain": []}
     paper = _paper_with_text()
     fixed_titles = {"Questions Worth Asking the Speaker", "Key Take-Away"}
 
@@ -108,19 +108,26 @@ def _prepare_mocks(monkeypatch, generation=None, discussion=None):
         calls["openreview"].append(query)
         return discussion
 
-    def fake_generate_closing(_paper, other_titles=None, claims=None, discussion=None):
-        calls["closing"].append({"other_titles": other_titles, "claims": claims,
-                                 "discussion": discussion})
+    def fake_generate_closing(_paper, other_titles=None):
+        calls["closing"].append({"other_titles": other_titles})
         result = resolved(_paper)
         by_title = {section["title"]: section["content"] for section in result.get("sections", [])}
         return {
-            "questions": result.get("questions") or [_mock_question(
-                by_title.get("Questions Worth Asking the Speaker",
-                             "Questions Worth Asking the Speaker content."))],
+            "questions": by_title.get("Questions Worth Asking the Speaker",
+                                      "- Questions Worth Asking the Speaker content."),
             "take_away": by_title.get("Key Take-Away", "Key Take-Away content."),
             "short_briefing": result.get("short_briefing", ""),
             "prerequisites": result.get("prerequisites", ""),
         }
+
+    def fake_generate_plain(_paper, other_titles=None):
+        calls["plain"].append({"other_titles": other_titles})
+        return resolved(_paper).get("plain_questions", "- A plain question?")
+
+    def fake_generate_critical(_paper, claims, discussion=None):
+        calls["critical"].append({"claims": claims, "discussion": discussion})
+        return [dict(q) for q in resolved(_paper).get("questions")
+                or [_mock_question("Does self-attention alone explain the gain?")]]
 
     monkeypatch.setattr(arxiv, "find_paper", fake_find)
     monkeypatch.setattr(arxiv, "extract_paper", fake_extract)
@@ -129,6 +136,8 @@ def _prepare_mocks(monkeypatch, generation=None, discussion=None):
     monkeypatch.setattr(llm, "generate_preparation_section_content", fake_generate_section_content)
     monkeypatch.setattr(llm, "generate_preparation_closing", fake_generate_closing)
     monkeypatch.setattr(llm, "generate_claim_map", fake_generate_claim_map)
+    monkeypatch.setattr(llm, "generate_critical_questions", fake_generate_critical)
+    monkeypatch.setattr(llm, "generate_plain_questions", fake_generate_plain)
     monkeypatch.setattr(arxiv, "fetch_openreview", fake_fetch_openreview)
     return calls
 
@@ -354,14 +363,7 @@ def test_generate_preparation_makes_multiple_requests(monkeypatch):
         ]},
         {"content": "Background content."},
         {"content": "Method content."},
-        {"claims": [{"id": "C1", "claim": "Curvature helps deep nets.", "artifact": "Figure 1",
-                     "quote": "Paper text Paper text Paper text Paper text",
-                     "location": "Results", "assumptions": []}]},
-        {"questions": [{"tag": "mechanism", "claim_ids": ["C1"],
-                        "question": "Questions to ask the speaker?",
-                        "quote": "Paper text Paper text Paper text Paper text",
-                        "location": "Results", "why_it_matters": "It is the main claim.",
-                        "decisive_answer": "A first-order method matching it."}],
+        {"questions": "- Questions to ask the speaker?",
          "take_away": "The key take-away is X.",
          "short_briefing": "A short briefing.", "prerequisites": "Know linear algebra."},
     ]
@@ -400,15 +402,15 @@ def test_generate_preparation_makes_multiple_requests(monkeypatch):
     }
     result = llm.generate_preparation(paper)
 
-    assert len(captured) == 5
+    # titles + 2 sections + closing; no claim map by default
+    assert len(captured) == 4
     assert result["short_briefing"] == "A short briefing."
     assert result["prerequisites"] == "Know linear algebra."
     assert [s["title"] for s in result["sections"]] == [
         "Background", "Method", "Questions Worth Asking the Speaker", "Key Take-Away"]
     assert result["sections"][0]["content"] == "Background content."
     assert result["sections"][3]["content"] == "The key take-away is X."
-    assert "**Questions to ask the speaker?**" in result["sections"][2]["content"]
-    assert result["quote_verification"]["match_rate"] == 1.0
+    assert result["sections"][2]["content"] == "- Questions to ask the speaker?"
     # First call asks for section titles only.
     assert "sections" in json.loads(json.dumps(responses[0]))
     # Section content calls each include its own title in the user message.
@@ -418,10 +420,9 @@ def test_generate_preparation_makes_multiple_requests(monkeypatch):
     assert len({c["messages"][0]["content"] for c in captured}) == 1
     paper_prefix = captured[0]["messages"][1]["content"].split("\n\nTask:")[0]
     assert all(c["messages"][1]["content"].startswith(paper_prefix) for c in captured)
-    # The claim map is its own request; the closing request receives it after the task.
-    assert '"claims"' in captured[3]["messages"][1]["content"]
-    assert '"questions"' in captured[4]["messages"][1]["content"]
-    assert "Claim–evidence map (JSON)" in captured[4]["messages"][1]["content"]
+    # The closing request writes plain questions: no claim map or reviews are attached.
+    assert '"questions"' in captured[3]["messages"][1]["content"]
+    assert "Claim–evidence map" not in captured[3]["messages"][1]["content"]
 
 
 def test_prerequisites_rendered_from_cache(tmp_path, monkeypatch):
@@ -518,8 +519,11 @@ def test_sections_are_saved_individually(tmp_path, monkeypatch):
     assert (section_dir / "1.json").is_file()
     first = json.loads((section_dir / "0.json").read_text())
     second = json.loads((section_dir / "1.json").read_text())
-    assert first == {"title": "First section", "content": "First body."}
-    assert second == {"title": "Second section", "content": "Second body."}
+    assert {k: v for k, v in first.items() if k != "made_by"} == {
+        "title": "First section", "content": "First body."}
+    assert first["made_by"]["part"] == "section-0"
+    assert {k: v for k, v in second.items() if k != "made_by"} == {
+        "title": "Second section", "content": "Second body."}
     assert storage.load_sections(sid, 0)[:2] == [first, second]
 
 
@@ -542,10 +546,10 @@ def test_progress_state_tracks_requests(tmp_path, monkeypatch):
 
     state = storage.load_generation_state(sid, 0)
     assert state["status"] == "complete"
-    # titles + claim map + 2 sections + closing
-    assert state["completed_requests"] == 5
-    assert state["total_requests"] == 5
-    assert state["claims_done"] is True
+    # titles + 2 sections + closing
+    assert state["completed_requests"] == 4
+    assert state["total_requests"] == 4
+    assert "claims_done" not in state
     assert state["section_done"] == [True, True, True, True]
     assert [section["title"] for section in storage.load_sections(sid, 0)] == [
         "Alpha",
@@ -575,7 +579,7 @@ def test_section_content_requests_receive_other_titles(tmp_path, monkeypatch):
 
     def closing(paper, other_titles=None, **kwargs):
         captured["closing"] = other_titles
-        return {"questions": [_mock_question("Q?")], "take_away": "T.",
+        return {"questions": "- Q?", "take_away": "T.",
                 "short_briefing": "Briefing", "prerequisites": ""}
 
     monkeypatch.setattr(llm, "generate_preparation_section_content", content)
@@ -1171,7 +1175,7 @@ def test_closing_request_runs_once_per_guide(tmp_path, monkeypatch):
     assert closing_calls == [["Alpha"]]
     state = storage.load_generation_state(sid, 0)
     assert state["short_briefing"] == "Briefing"
-    assert state["completed_requests"] == state["total_requests"] == 4
+    assert state["completed_requests"] == state["total_requests"] == 3
 
 
 def test_prepare_status_endpoint_reports_progress(tmp_path, monkeypatch):
@@ -1195,7 +1199,7 @@ def test_prepare_status_endpoint_reports_progress(tmp_path, monkeypatch):
     assert client.get(f"/prepare/{sid}/9/status").status_code == 404
 
 
-# --- claim map, raw sources and quote verification ---------------------------
+# --- raw sources and on-request critical questions ----------------------------
 
 DISCUSSION = {
     "forum_id": "abc123", "url": "https://openreview.net/forum?id=abc123", "available": True,
@@ -1206,187 +1210,249 @@ DISCUSSION = {
     "reviewer_comments": [], "meta_reviews": [], "decisions": [], "comments": [],
 }
 
+CRITICAL_PREP = {
+    "short_briefing": "Briefing",
+    "sections": [{"title": "Alpha", "content": "Alpha content."},
+                 {"title": "Questions Worth Asking the Speaker",
+                  "content": "- What problem does this solve?\n- How would it be used in practice?"}],
+    "questions": [
+        _mock_question("Grounded?"),
+        _mock_question("Invented?", quote="a sentence the paper never contains"),
+    ],
+}
 
-def test_claims_sources_and_quote_verification_are_persisted(tmp_path, monkeypatch):
+
+def _extract_with_sources(found_paper):
+    paper = _paper_with_text(found_paper)
+    paper.update(source_kind="latex", source_text=paper["paper_text"],
+                 latex_source="\\documentclass{article}",
+                 versions={"versions": [{"version": "v1", "date": "2017-06-12"}],
+                           "comments": "", "journal_ref": ""})
+    return paper
+
+
+def _generated_guide(tmp_path, monkeypatch, generation=CRITICAL_PREP, discussion=DISCUSSION):
     client = _make_client(tmp_path, monkeypatch)
     sid = _create_session(client)
-    prep = {
-        "short_briefing": "Briefing",
-        "sections": [{"title": "Alpha", "content": "Alpha content."}],
-        "questions": [
-            _mock_question("Grounded?"),
-            _mock_question("Invented?", quote="a sentence the paper never contains"),
-        ],
-    }
-    calls = _prepare_mocks(monkeypatch, generation=prep, discussion=DISCUSSION)
-
-    def extract_with_sources(found_paper):
-        paper = _paper_with_text(found_paper)
-        paper.update(source_kind="latex", source_text=paper["paper_text"],
-                     latex_source="\\documentclass{article}",
-                     versions={"versions": [{"version": "v1", "date": "2017-06-12"}],
-                               "comments": "", "journal_ref": ""})
-        return paper
-
-    monkeypatch.setattr(arxiv, "extract_paper", extract_with_sources)
+    calls = _prepare_mocks(monkeypatch, generation=generation, discussion=discussion)
+    monkeypatch.setattr(arxiv, "extract_paper", _extract_with_sources)
     client.post(f"/prepare/{sid}/0/generate", data={"arxiv_query": ""}, follow_redirects=False)
     assert _wait_preparation_done(tmp_path, sid, 0)
+    return client, sid, calls
 
-    claims = storage.load_claims(sid, 0)
-    assert [c["id"] for c in claims["claims"]] == ["C1"]
-    assert claims["claims"][0]["quote_verified"] is True
-    assert claims["verification"]["claims_match_rate"] == 1.0
 
+def _wait_critical(sid, row_index, status, timeout=2.0):
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        record = storage.load_critical(sid, row_index)
+        if (record and record.get("status") == status
+                and not main.sm.parts_active(sid, row_index)):
+            return record
+        time.sleep(0.01)
+    raise AssertionError(f"critical did not become {status!r}: "
+                         f"{storage.load_critical(sid, row_index)!r}")
+
+
+def test_default_run_writes_plain_questions_and_no_claim_map(tmp_path, monkeypatch):
+    client, sid, calls = _generated_guide(tmp_path, monkeypatch)
+
+    assert calls["claims"] == 0 and calls["critical"] == []
+    assert storage.load_claims(sid, 0) is None
+    assert storage.load_critical(sid, 0) is None
+    # Raw sources are still kept, so critical questions need no refetch later.
     assert storage.load_source_file(sid, 0, "text.txt").startswith("The Transformer")
     assert storage.load_source_file(sid, 0, "source.tex") == "\\documentclass{article}"
     assert storage.load_source_file(sid, 0, "versions.json")["versions"][0]["version"] == "v1"
     assert storage.load_source_file(sid, 0, "openreview.json")["forum_id"] == "abc123"
 
-    # The closing request saw the claim map and the reviews with rebuttals.
-    assert calls["closing"][0]["claims"][0]["id"] == "C1"
-    assert calls["closing"][0]["discussion"]["forum_id"] == "abc123"
-
     record = storage.load_preparation(sid, 0)
-    verification = record["quote_verification"]
-    assert verification["questions_total"] == 2
-    assert verification["questions_verified"] == 1
-    assert verification["match_rate"] == 0.5
-    assert verification["dropped"] == 1
-    assert verification["claims_match_rate"] == 1.0
-    assert record["source"]["source_kind"] == "latex"
-    assert record["source"]["openreview"]["reviews"] == 1
+    assert "quote_verification" not in record
     assert record["source"]["openreview"]["author_responses"] == 1
-
     questions_section = record["sections"][-2]
     assert questions_section["title"] == "Questions Worth Asking the Speaker"
-    assert "Grounded?" in questions_section["content"]
-    assert "Invented?" not in questions_section["content"]
-    assert [q["dropped"] for q in questions_section["questions"]] == [False, True]
-    # Rebuttals exist, so questions without a beyond_rebuttal note are flagged.
-    assert any("rebuttal" in issue for issue in questions_section["questions"][0]["issues"])
+    assert questions_section["content"].startswith("- What problem does this solve?")
+    assert "questions" not in questions_section
+
+    state = storage.load_generation_state(sid, 0)
+    assert state["completed_requests"] == state["total_requests"] == 3
 
     page = client.get(f"/prepare/{sid}/0").text
-    assert "<blockquote>" in page and "Grounded?" in page and "Invented?" not in page
+    assert "<li>What problem does this solve?</li>" in page
+    assert 'href="#questions">Questions <span class="count">2</span>' in page
+    assert 'action="/prepare/%s/0/parts/critical"' % sid in page
+    assert "Generate critical questions" in page
+    assert 'class="q-card"' not in page
 
-    state = storage.load_generation_state(sid, 0)
-    assert state["completed_requests"] == state["total_requests"] == 4
+
+def test_critical_questions_on_request_use_saved_sources(tmp_path, monkeypatch):
+    client, sid, calls = _generated_guide(tmp_path, monkeypatch)
+
+    r = client.post(f"/prepare/{sid}/0/parts/critical", follow_redirects=False)
+    assert r.status_code == 303
+    assert r.headers["location"] == f"/prepare/{sid}/0#critical"
+    record = _wait_critical(sid, 0, "complete")
+
+    # Built from the saved sources: the OpenReview forum is not fetched a second time.
+    assert len(calls["openreview"]) == 1
+    assert calls["claims"] == 1
+    assert calls["critical"][0]["claims"][0]["id"] == "C1"
+    assert calls["critical"][0]["discussion"]["forum_id"] == "abc123"
+    claims = storage.load_claims(sid, 0)
+    assert claims["claims"][0]["quote_verified"] is True
+
+    assert record["has_rebuttals"] is True
+    assert [q["dropped"] for q in record["items"]] == [False, True]
+    assert any("rebuttal" in issue for issue in record["items"][0]["issues"])
+    verification = record["verification"]
+    assert verification["questions_total"] == 2 and verification["dropped"] == 1
+    assert verification["claims_match_rate"] == 1.0
+
+    page = client.get(f"/prepare/{sid}/0").text
+    # Plain questions stay first; the critical cards follow below them.
+    assert page.index("<li>What problem does this solve?</li>") < page.index('id="critical"') \
+        < page.index("Grounded?")
+    assert 'class="q-card"' in page and "Invented?" not in page
+    assert "targets C1 (Table 2): Self-attention alone suffices for translation" in page
+    assert "Goes past the authors' OpenReview rebuttal" in page
+    assert 'href="#critical">Critical questions <span class="count">1</span>' in page
+    assert "Generate critical questions" not in page
+
+    # Already generated: asking again is refused and makes no request.
+    r = client.post(f"/prepare/{sid}/0/parts/critical", follow_redirects=False)
+    assert r.status_code == 409 and "already exists" in r.text
+    assert calls["claims"] == 1 and len(calls["critical"]) == 1
 
 
-def test_claim_map_runs_concurrently_with_titles(tmp_path, monkeypatch):
+def test_parts_need_something_to_build_on(tmp_path, monkeypatch):
     client = _make_client(tmp_path, monkeypatch)
     sid = _create_session(client)
-    prep = {"short_briefing": "Briefing", "sections": [{"title": "Alpha", "content": "A."}]}
-    _prepare_mocks(monkeypatch, generation=prep)
-    base_titles = llm.generate_preparation_section_titles
-    base_claims = llm.generate_claim_map
-    barrier = threading.Barrier(2)
+    calls = _prepare_mocks(monkeypatch)
 
-    def titles(paper):
-        barrier.wait(timeout=5)
-        return base_titles(paper)
+    r = client.post(f"/prepare/{sid}/0/parts/critical", follow_redirects=False)
+    assert r.status_code == 409 and "Generate the guide first." in r.text
 
-    def claims(paper):
-        barrier.wait(timeout=5)
-        return base_claims(paper)
+    # A paused guide with no saved text and no known source cannot rebuild its inputs.
+    storage.save_generation_state(sid, 0, {"status": "paused", "section_titles": ["A", "B"],
+                                           "section_done": [True, False, False, False]})
+    storage.save_section(sid, 0, 0, {"title": "A", "content": "A."})
+    r = client.post(f"/prepare/{sid}/0/parts/section-1", follow_redirects=False)
+    assert r.status_code == 409 and "source is unknown" in r.text
+    page = client.get(f"/prepare/{sid}/0").text
+    assert "regenerate the guide to make this" in page
+    assert 'action="/prepare/%s/0/parts/' % sid not in page
+    assert calls["critical"] == [] and storage.load_critical(sid, 0) is None
 
-    monkeypatch.setattr(llm, "generate_preparation_section_titles", titles)
-    monkeypatch.setattr(llm, "generate_claim_map", claims)
-    client.post(f"/prepare/{sid}/0/generate", data={"arxiv_query": ""}, follow_redirects=False)
-    assert _wait_preparation_done(tmp_path, sid, 0)
-    assert not barrier.broken
+    assert client.post(f"/prepare/{sid}/0/parts/nonsense",
+                       follow_redirects=False).status_code == 404
 
 
-def test_pause_during_claims_keeps_the_saved_map_on_resume(tmp_path, monkeypatch):
-    client = _make_client(tmp_path, monkeypatch)
-    sid = _create_session(client)
-    prep = {"short_briefing": "Briefing", "sections": [{"title": "Alpha", "content": "A."}]}
-    calls = _prepare_mocks(monkeypatch, generation=prep)
-    base_claims = llm.generate_claim_map
+def test_critical_questions_failure_is_saved_and_can_be_retried(tmp_path, monkeypatch):
+    client, sid, calls = _generated_guide(tmp_path, monkeypatch)
+
+    def failing(_paper, claims, discussion=None):
+        raise ValueError("LLM response is missing critical questions.")
+
+    monkeypatch.setattr(llm, "generate_critical_questions", failing)
+    client.post(f"/prepare/{sid}/0/parts/critical", follow_redirects=False)
+    record = _wait_critical(sid, 0, "error")
+    assert record["error"] == "LLM response is missing critical questions."
+
+    page = client.get(f"/prepare/{sid}/0").text
+    assert "LLM response is missing critical questions." in page
+    assert ">Try again</button>" in page
+    # The guide itself is untouched.
+    assert storage.load_generation_state(sid, 0)["status"] == "complete"
+
+
+def test_regenerate_and_clear_wait_for_critical_questions(tmp_path, monkeypatch):
+    client, sid, calls = _generated_guide(tmp_path, monkeypatch)
     started, release = threading.Event(), threading.Event()
 
-    def gated_claims(paper):
+    def gated(_paper, claims, discussion=None):
         started.set()
         assert release.wait(timeout=5)
-        return base_claims(paper)
+        return [_mock_question("Grounded?")]
 
-    monkeypatch.setattr(llm, "generate_claim_map", gated_claims)
-    client.post(f"/prepare/{sid}/0/generate", data={"arxiv_query": ""}, follow_redirects=False)
+    monkeypatch.setattr(llm, "generate_critical_questions", gated)
+    client.post(f"/prepare/{sid}/0/parts/critical", follow_redirects=False)
     assert started.wait(timeout=5)
-    assert client.post(f"/prepare/{sid}/0/pause", follow_redirects=False).status_code == 303
+
+    status = client.get(f"/prepare/{sid}/0/status").json()
+    assert status["parts"]["critical"] == "running" and status["parts_running"] is True
+    assert status["active"] is False and "critical=running" in status["version"]
+    page = client.get(f"/prepare/{sid}/0").text
+    assert "Generating critical questions…" in page
+    assert "!s.parts_running" in page  # the page keeps polling
+
+    assert client.post(f"/prepare/{sid}/0/parts/critical", follow_redirects=False).status_code == 409
+    r = client.post(f"/prepare/{sid}/0/regenerate", data={"arxiv_query": ""},
+                    follow_redirects=False)
+    assert r.status_code == 409 and "Wait for the parts being generated to finish." in r.text
+    assert client.post(f"/prepare/{sid}/0/clear", follow_redirects=False).status_code == 409
+    assert storage.load_preparation(sid, 0) is not None
+
     release.set()
-
-    deadline = time.time() + 5
-    while time.time() < deadline:
-        state = storage.load_generation_state(sid, 0)
-        if state.get("claims_done") and not main.sm.run_active(sid, 0):
-            break
-        time.sleep(0.01)
-    state = storage.load_generation_state(sid, 0)
-    assert state["status"] == "paused" and state["claims_done"] is True
-    # titles + the in-flight claim map finished; sections and closing never started
-    assert state["completed_requests"] == 2
-    assert storage.load_sections(sid, 0) == []
-
-    assert client.post(f"/prepare/{sid}/0/resume", follow_redirects=False).status_code == 303
-    assert _wait_preparation_done(tmp_path, sid, 0)
-    assert calls["claims"] == 1
-    state = storage.load_generation_state(sid, 0)
-    assert state["completed_requests"] == state["total_requests"] == 4
-
-
-def test_regenerate_clears_claims_and_sources(tmp_path, monkeypatch):
-    client = _make_client(tmp_path, monkeypatch)
-    sid = _create_session(client)
-    _prepare_mocks(monkeypatch, generation={"short_briefing": "B",
-                                            "sections": [{"title": "Alpha", "content": "A."}]},
-                   discussion=DISCUSSION)
-    client.post(f"/prepare/{sid}/0/generate", data={"arxiv_query": ""}, follow_redirects=False)
-    assert _wait_preparation_done(tmp_path, sid, 0)
-    assert storage.load_claims(sid, 0) is not None
-    assert storage.load_source_file(sid, 0, "openreview.json") is not None
-
+    _wait_critical(sid, 0, "complete")
     assert client.post(f"/prepare/{sid}/0/clear", follow_redirects=False).status_code == 303
+    assert storage.load_critical(sid, 0) is None
     assert storage.load_claims(sid, 0) is None
     assert storage.load_source_file(sid, 0, "openreview.json") is None
     assert storage.load_source_file(sid, 0, "text.txt") is None
 
 
-def test_resuming_a_guide_whose_closing_predates_claim_maps_skips_claims(tmp_path, monkeypatch):
+def test_regenerate_clears_critical_questions(tmp_path, monkeypatch):
+    client, sid, calls = _generated_guide(tmp_path, monkeypatch)
+    client.post(f"/prepare/{sid}/0/parts/critical", follow_redirects=False)
+    _wait_critical(sid, 0, "complete")
+
+    client.post(f"/prepare/{sid}/0/regenerate", data={"arxiv_query": ""},
+                follow_redirects=False)
+    assert _wait_preparation_done(tmp_path, sid, 0)
+    assert storage.load_critical(sid, 0) is None
+    assert storage.load_claims(sid, 0) is None
+
+
+def test_interrupted_critical_questions_become_a_retryable_error(tmp_path, monkeypatch):
+    client, sid, calls = _generated_guide(tmp_path, monkeypatch)
+    # A record left "running" by a server restart has no live job.
+    storage.save_critical(sid, 0, {"status": "running"})
+
+    assert client.get(f"/prepare/{sid}/0/status").json()["parts"]["critical"] == "error"
+    record = storage.load_critical(sid, 0)
+    assert record["status"] == "error" and "interrupted" in record["error"]
+    page = client.get(f"/prepare/{sid}/0").text
+    assert ">Try again</button>" in page
+
+
+def test_chat_summary_includes_finished_critical_questions(tmp_path, monkeypatch):
+    client, sid, calls = _generated_guide(tmp_path, monkeypatch)
+    client.post(f"/prepare/{sid}/0/parts/critical", follow_redirects=False)
+    _wait_critical(sid, 0, "complete")
+
+    summary = main._summary_context(storage.load_preparation(sid, 0),
+                                    storage.load_critical(sid, 0),
+                                    storage.load_claims(sid, 0)["claims"])
+    assert "### Questions Worth Asking the Speaker\n\n- What problem does this solve?" in summary
+    assert "### Critical questions" in summary and "Grounded?" in summary
+    assert "Invented?" not in summary
+
+
+def test_rerender_questions_updates_legacy_section_and_record_without_llm(tmp_path, monkeypatch):
     client = _make_client(tmp_path, monkeypatch)
     sid = _create_session(client)
-    storage.save_section(sid, 0, 1, {"title": "Questions Worth Asking the Speaker", "content": "- Q"})
-    storage.save_section(sid, 0, 2, {"title": "Key Take-Away", "content": "T"})
-    storage.save_generation_state(sid, 0, {
-        "status": "paused", "arxiv_query": "Attention Is All You Need",
-        "section_titles": ["Alpha"], "section_done": [False, True, True],
-        "short_briefing": "Old briefing", "completed_requests": 2, "total_requests": 3})
-    calls = _prepare_mocks(monkeypatch, generation={
-        "short_briefing": "B", "sections": [{"title": "Alpha", "content": "A."}]})
-
-    assert client.post(f"/prepare/{sid}/0/resume", follow_redirects=False).status_code == 303
-    assert _wait_preparation_done(tmp_path, sid, 0)
-    assert calls["claims"] == 0 and calls["closing"] == []
-    state = storage.load_generation_state(sid, 0)
-    assert state["claims_done"] is True
-    assert state["completed_requests"] == state["total_requests"] == 4
-
-
-def test_rerender_questions_updates_section_and_record_without_llm(tmp_path, monkeypatch):
-    client = _make_client(tmp_path, monkeypatch)
-    sid = _create_session(client)
-    calls = _prepare_mocks(monkeypatch, generation={
-        "short_briefing": "B", "sections": [{"title": "Alpha", "content": "A."}]})
-    client.post(f"/prepare/{sid}/0/generate", data={"arxiv_query": ""}, follow_redirects=False)
-    assert _wait_preparation_done(tmp_path, sid, 0)
-    deadline = time.time() + 2
-    while main.sm.run_active(sid, 0) and time.time() < deadline:
-        time.sleep(0.01)
-
-    # Simulate a guide rendered before claims were spelled out next to their IDs.
-    section = storage.load_sections(sid, 0)[1]
-    section["content"] = "old rendering"
-    storage.save_section(sid, 0, 1, section)
-    closing_calls = len(calls["closing"])
+    calls = _prepare_mocks(monkeypatch)
+    # A guide generated while the structured questions lived in the questions section.
+    storage.save_claims(sid, 0, {"claims": MOCK_CLAIMS})
+    sections = [{"title": "Alpha", "content": "A."},
+                {"title": "Questions Worth Asking the Speaker", "content": "old rendering",
+                 "questions": [_question("Kept question?")]},
+                {"title": "Key Take-Away", "content": "T."}]
+    for index, section in enumerate(sections):
+        storage.save_section(sid, 0, index, section)
+    storage.save_generation_state(sid, 0, {"status": "complete", "section_titles": ["Alpha"],
+                                           "section_done": [True, True, True]})
+    storage.save_preparation(sid, 0, {"source": {"title": "T", "authors": []},
+                                      "sections": sections})
 
     assert main.rerender_questions(sid, 0) is True
 
@@ -1394,7 +1460,7 @@ def test_rerender_questions_updates_section_and_record_without_llm(tmp_path, mon
     assert expected in storage.load_sections(sid, 0)[1]["content"]
     assert expected in storage.load_preparation(sid, 0)["sections"][1]["content"]
     assert storage.load_preparation(sid, 0)["sections"][0]["title"] == "Alpha"
-    assert len(calls["closing"]) == closing_calls and calls["claims"] == 1
+    assert calls["closing"] == [] and calls["claims"] == 0
     assert expected in client.get(f"/prepare/{sid}/0").text
 
 
@@ -1414,13 +1480,13 @@ def _question(text, *, verified=True, dropped=False, **extra):
             "quote_verified": verified, "dropped": dropped, **extra}
 
 
-def test_guide_page_leads_with_questions_then_takeaway(tmp_path, monkeypatch):
+def test_legacy_structured_questions_show_as_critical_cards(tmp_path, monkeypatch):
     client = _make_client(tmp_path, monkeypatch)
     sid = _create_session(client)
     storage.save_claims(sid, 0, {"claims": [{"id": "C1", "claim": "Attention suffices.",
                                              "artifact": "Table 2"}]})
     storage.save_preparation(sid, 0, {
-        "source": {"title": "T", "authors": []},
+        "source": {"title": "T", "authors": [], "arxiv_id": "1706.03762"},
         "short_briefing": "Briefing text.",
         "sections": [
             {"title": "Method", "content": "Method body."},
@@ -1432,16 +1498,22 @@ def test_guide_page_leads_with_questions_then_takeaway(tmp_path, monkeypatch):
     })
     page = client.get(f"/prepare/{sid}/0").text
 
-    # Reading order: questions, take-away, briefing, then the sections.
+    # Reading order: questions, critical questions, take-away, briefing, then the sections.
     order = [page.index(marker) for marker in
-             ('id="questions"', 'id="takeaway"', 'id="briefing"', "Method body.")]
+             ('id="questions"', 'id="critical"', "Kept question?", 'id="takeaway"',
+              'id="briefing"', "Method body.")]
     assert order == sorted(order)
-    # Structured questions render as cards; dropped ones never reach the page.
+    # Structured questions from before plain questions existed render as critical
+    # cards; dropped ones never reach the page.
     assert 'class="q-card"' in page and "Kept question?" in page
     assert "Dropped question?" not in page
     assert "targets C1 (Table 2): Attention suffices" in page
-    # The contents link to the questions carries the count.
-    assert 'href="#questions">Questions <span class="count">1</span>' in page
+    assert "its earlier questions are under" in page
+    assert 'href="#critical">Critical questions <span class="count">1</span>' in page
+    assert 'href="#questions">Questions</a>' in page
+    # The old questions count as the critical ones; plain questions can be added.
+    assert "Generate critical questions" not in page
+    assert 'action="/prepare/%s/0/parts/plain-questions"' % sid in page
     # The fixed sections are not repeated as ordinary guide sections.
     assert page.count("The take-away.") == 1
 

@@ -14,7 +14,7 @@ from markupsafe import Markup
 from fastapi.responses import JSONResponse, RedirectResponse, Response
 from fastapi.templating import Jinja2Templates
 
-from app import arxiv, llm, questions, storage
+from app import arxiv, llm, parts, questions, storage
 from app import state as sm
 from app.config import (
     LOCKED_SOURCES,
@@ -272,6 +272,333 @@ def _start_preparation_thread(sid: str, row_index: int, query: str, row: dict,
                      daemon=True).start()
 
 
+def _saved_source(sid: str, row_index: int, state: dict) -> dict:
+    return state.get("source") or (storage.load_preparation(sid, row_index) or {}).get("source") or {}
+
+
+def _saved_paper(sid: str, row_index: int, state: dict) -> dict:
+    """The paper dict a guide was generated from, rebuilt from its saved source summary,
+    paper text and raw sources."""
+    paper_text = storage.load_paper_text(sid, row_index)
+    if not paper_text:
+        raise ValueError("The paper text for this guide was not saved. "
+                         "Regenerate the guide first.")
+    source = _saved_source(sid, row_index, state)
+    paper = {key: source.get(key) for key in
+             ("arxiv_id", "url", "pdf_url", "title", "abstract")}
+    paper.update({key: source.get(key) or [] for key in ("authors", "categories")})
+    paper["published"] = source.get("published") or ""
+    paper["paper_text"] = paper_text
+    paper["source_text"] = storage.load_source_file(sid, row_index, "text.txt") or paper_text
+    versions = storage.load_source_file(sid, row_index, "versions.json")
+    if versions:
+        paper["versions"] = versions
+    return paper
+
+
+def _refetch_paper(sid: str, row_index: int, state: dict) -> None:
+    """Fetch the paper text again from the saved source (no LLM call), for guides made
+    before the text was saved, and keep it with the raw sources."""
+    source = _saved_source(sid, row_index, state)
+    link = source.get("pdf_url") or source.get("url") or ""
+    if not (source.get("arxiv_id") or link):
+        raise ValueError("The paper text for this guide was not saved and its source is "
+                         "unknown. Regenerate the guide.")
+    paper = arxiv.extract_paper({
+        "arxiv_id": source.get("arxiv_id") or "",
+        "url": source.get("url") or link,
+        "pdf_url": link,
+        "title": source.get("title") or "",
+        "abstract": source.get("abstract") or "",
+        "authors": source.get("authors") or [],
+        "published": source.get("published") or "",
+        "categories": source.get("categories") or [],
+    })
+    if not paper.get("paper_text"):
+        raise ValueError("Could not read the paper text again. Regenerate the guide.")
+    storage.save_paper_text(sid, row_index, paper["paper_text"])
+    _save_sources(sid, row_index, paper, None)
+
+
+def _materialize_sections(sid: str, row_index: int) -> None:
+    """Guides saved as a final record only get their sections written out as files
+    (in order), so a part can add or replace one without losing the rest."""
+    with sm.lock_for(sid, row_index):
+        if storage.load_indexed_sections(sid, row_index):
+            return
+        record = storage.load_preparation(sid, row_index) or {}
+        for idx, section in enumerate(record.get("sections") or []):
+            storage.save_section(sid, row_index, idx, section)
+
+
+def _ensure_inputs(sid: str, row_index: int, state: dict,
+                   need_discussion: bool = False) -> tuple[dict, dict | None]:
+    """The paper, and optionally its OpenReview discussion, for an on-request part.
+
+    Saved inputs are reused; missing ones are rebuilt (paper text re-fetched from the
+    saved source, the discussion fetched once). Single-flight per guide, so parts
+    started together never fetch twice."""
+    with sm.inputs_lock_for(sid, row_index):
+        if storage.load_paper_text(sid, row_index) is None:
+            _refetch_paper(sid, row_index, state)
+        paper = _saved_paper(sid, row_index, state)
+        discussion = None
+        if need_discussion:
+            discussion = storage.load_source_file(sid, row_index, "openreview.json")
+            if discussion is None:
+                discussion = _fetch_discussion(paper, state.get("arxiv_query") or "")
+                if discussion:
+                    storage.save_source_file(sid, row_index, "openreview.json", discussion)
+    return paper, discussion
+
+
+# --- saving generated sections (shared by the main run and on-request parts) -----
+
+def _record_section(sid: str, row_index: int, idx: int, section: dict, ai_count: int,
+                    touch=None) -> None:
+    """Save one AI section and set its ``section_done`` flag together under the
+    per-guide lock, so a reader never sees one without the other. ``touch(state)`` may
+    update bookkeeping (tokens, duration) in the same write."""
+    with sm.lock_for(sid, row_index):
+        state = storage.load_generation_state(sid, row_index) or sm.new_preparation_state("")
+        storage.save_section(sid, row_index, idx, section)
+        done = sm.normalize_section_done(state, ai_count + len(llm.FIXED_SECTION_TITLES))
+        done[idx] = True
+        state["completed_requests"] = sm.completed_requests(done, ai_count)
+        state["total_requests"] = state.get("total_requests") or sm.total_requests(ai_count)
+        if touch is not None:
+            touch(state)
+        storage.save_generation_state(sid, row_index, state)
+
+
+def _record_closing(sid: str, row_index: int, sections: list[dict], short_briefing: str,
+                    prerequisites: str, ai_count: int, touch=None) -> None:
+    """Save the two fixed sections and the executive briefing in one locked write."""
+    with sm.lock_for(sid, row_index):
+        state = storage.load_generation_state(sid, row_index) or sm.new_preparation_state("")
+        for offset, section in enumerate(sections):
+            storage.save_section(sid, row_index, ai_count + offset, section)
+        section_count = ai_count + len(llm.FIXED_SECTION_TITLES)
+        done = sm.normalize_section_done(state, section_count)
+        for i in range(ai_count, section_count):
+            done[i] = True
+        state["short_briefing"] = short_briefing
+        state["prerequisites"] = prerequisites
+        state["completed_requests"] = sm.completed_requests(done, ai_count)
+        state["total_requests"] = state.get("total_requests") or sm.total_requests(ai_count)
+        if touch is not None:
+            touch(state)
+        storage.save_generation_state(sid, row_index, state)
+
+
+def _closing_sections(closing: dict, part_key: str = "closing") -> list[dict]:
+    by = llm.made_by(part_key, "closing")
+    return [
+        {"title": llm.FIXED_SECTION_TITLES[0], "content": closing["questions"], "made_by": by},
+        {"title": llm.FIXED_SECTION_TITLES[1], "content": closing["take_away"], "made_by": by},
+    ]
+
+
+def _final_record(sid: str, row_index: int, state: dict, tokens: dict,
+                  duration: float) -> dict:
+    return {
+        "generated_at": datetime.now(timezone.utc).isoformat(),
+        "source": _saved_source(sid, row_index, state),
+        "short_briefing": state.get("short_briefing", ""),
+        "prerequisites": state.get("prerequisites", ""),
+        "sections": storage.load_sections(sid, row_index),
+        "tokens": dict(tokens),
+        "duration_seconds": duration,
+    }
+
+
+def _finish_if_whole(sid: str, row_index: int) -> bool:
+    """After a part filled a gap: refresh the final record if the guide has one;
+    otherwise write it and mark the guide complete once every section and the closing
+    exist. Never while a generation worker owns the guide (that worker finishes it).
+    Returns whether the guide became complete."""
+    if sm.run_active(sid, row_index):
+        return False
+    with sm.lock_for(sid, row_index):
+        state = storage.load_generation_state(sid, row_index)
+        if not state:
+            return False
+        record = storage.load_preparation(sid, row_index)
+        if record is not None:
+            record["sections"] = storage.load_sections(sid, row_index)
+            for key in ("short_briefing", "prerequisites"):
+                if state.get(key):
+                    record[key] = state[key]
+            storage.save_preparation(sid, row_index, record)
+            return False
+        ai_count = len(state.get("section_titles") or [])
+        saved = storage.load_indexed_sections(sid, row_index)
+        if not ai_count or not state.get("short_briefing") or not all(
+                i in saved for i in range(ai_count + len(llm.FIXED_SECTION_TITLES))):
+            return False
+        storage.save_preparation(sid, row_index, _final_record(
+            sid, row_index, state, state.get("tokens") or {},
+            state.get("duration_seconds") or 0))
+        state.pop("error", None)
+        storage.save_generation_state(sid, row_index, sm.mark_complete(state))
+        return True
+
+
+# --- on-request parts (app.parts): one maker per kind -----------------------------
+
+def _make_section(sid: str, row_index: int, part: parts.Part, state: dict,
+                  tokens: dict) -> None:
+    titles = parts.Snapshot.load(sid, row_index).ai_titles
+    paper, _ = _ensure_inputs(sid, row_index, state)
+    title = titles[part.index]
+    others = [t for t in titles + list(llm.FIXED_SECTION_TITLES) if t != title]
+    content = llm.generate_preparation_section_content(paper, title, others)
+    _record_section(sid, row_index, part.index,
+                    {"title": title, "content": content,
+                     "made_by": llm.made_by(part.key, "section")}, len(titles))
+    _finish_if_whole(sid, row_index)
+
+
+def _make_closing(sid: str, row_index: int, part: parts.Part, state: dict,
+                  tokens: dict) -> None:
+    titles = parts.Snapshot.load(sid, row_index).ai_titles
+    paper, _ = _ensure_inputs(sid, row_index, state)
+    closing = llm.generate_preparation_closing(paper, titles)
+    _record_closing(sid, row_index, _closing_sections(closing, part.key),
+                    closing["short_briefing"], closing["prerequisites"], len(titles))
+    _finish_if_whole(sid, row_index)
+
+
+def _make_plain_questions(sid: str, row_index: int, part: parts.Part, state: dict,
+                          tokens: dict) -> None:
+    """Plain-language questions alone. On a guide whose questions section holds the
+    older structured questions, those move to the critical questions first, so
+    nothing is lost or generated twice."""
+    titles = parts.Snapshot.load(sid, row_index).ai_titles
+    paper, _ = _ensure_inputs(sid, row_index, state)
+    plain = llm.generate_plain_questions(paper, titles + [llm.FIXED_SECTION_TITLES[1]])
+    questions_title = llm.FIXED_SECTION_TITLES[0]
+    with sm.lock_for(sid, row_index):
+        saved = storage.load_indexed_sections(sid, row_index)
+        idx, section = next(((i, s) for i, s in saved.items()
+                             if s.get("title") == questions_title),
+                            (len(titles), None))
+        critical = storage.load_critical(sid, row_index) or {}
+        if parts.questions_kind(section) == "structured" and critical.get("status") != "complete":
+            record = storage.load_preparation(sid, row_index) or {}
+            current = storage.load_generation_state(sid, row_index) or {}
+            discussion = storage.load_source_file(sid, row_index, "openreview.json")
+            storage.save_critical(sid, row_index, {
+                "status": sm.PartStatus.COMPLETE.value,
+                "generated_at": record.get("generated_at")
+                or datetime.now(timezone.utc).isoformat(),
+                "items": section["questions"],
+                "verification": record.get("quote_verification")
+                or current.get("quote_verification") or {},
+                "has_rebuttals": llm.has_rebuttals(discussion),
+                "made_by": {"part": "critical", "migrated_from": "questions-section"},
+            })
+        storage.save_section(sid, row_index, idx, {
+            "title": questions_title, "content": plain,
+            "made_by": llm.made_by(part.key, "plain-questions")})
+    _finish_if_whole(sid, row_index)
+
+
+def _make_critical(sid: str, row_index: int, part: parts.Part, state: dict,
+                   tokens: dict) -> None:
+    """Claim-targeted questions that go past any OpenReview rebuttal: reuse (or build)
+    the claim–evidence map, verify quotes and save ``<row>.critical.json``."""
+    started = time.monotonic()
+    paper, discussion = _ensure_inputs(sid, row_index, state, need_discussion=True)
+    source_text = _source_text(paper)
+    claims_record = storage.load_claims(sid, row_index)
+    if not (claims_record or {}).get("claims"):
+        claims = llm.generate_claim_map(paper)
+        claims_verification = questions.verify_claims(claims, questions.SourceIndex(source_text))
+        claims_record = {"claims": claims, "verification": claims_verification}
+        with sm.lock_for(sid, row_index):
+            storage.save_claims(sid, row_index, claims_record)
+    claims = claims_record["claims"]
+    rebuttals = llm.has_rebuttals(discussion)
+    raw = llm.generate_critical_questions(paper, claims, discussion)
+    finished = questions.finalize(raw, claims, source_text, rebuttals)
+    with sm.lock_for(sid, row_index):
+        storage.save_critical(sid, row_index, {
+            "status": sm.PartStatus.COMPLETE.value,
+            "generated_at": datetime.now(timezone.utc).isoformat(),
+            "items": finished["items"],
+            "verification": {**finished["verification"],
+                             **(claims_record.get("verification") or {})},
+            "has_rebuttals": rebuttals,
+            "made_by": llm.made_by(part.key, "critical"),
+            "tokens": dict(tokens),
+            "duration_seconds": time.monotonic() - started,
+        })
+
+
+_PART_MAKERS = {
+    "section": _make_section,
+    "closing": _make_closing,
+    "plain-questions": _make_plain_questions,
+    "critical": _make_critical,
+}
+
+
+def _add_tokens(sid: str, row_index: int, tokens: dict) -> None:
+    """Count a part's AI usage in the guide's totals (state and final record)."""
+    if not any(tokens.values()):
+        return
+    with sm.lock_for(sid, row_index):
+        for load, save in ((storage.load_generation_state, storage.save_generation_state),
+                           (storage.load_preparation, storage.save_preparation)):
+            target = load(sid, row_index)
+            if target is None:
+                continue
+            totals = dict(target.get("tokens") or {})
+            for key, value in tokens.items():
+                totals[key] = totals.get(key, 0) + value
+            target["tokens"] = totals
+            save(sid, row_index, target)
+
+
+def _run_part(sid: str, row_index: int, key: str, run_id: str) -> None:
+    """Background job for one on-request part (see ``sm.begin_part``)."""
+    tokens = {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0, "cached_tokens": 0}
+    tokens_lock = threading.Lock()
+
+    def _on_usage(usage):
+        with tokens_lock:
+            for token_key in tokens:
+                tokens[token_key] += usage.get(token_key, 0)
+
+    llm.set_usage_callback(_on_usage)
+    try:
+        part = parts.find(parts.Snapshot.load(sid, row_index), key)
+        if part is not None:
+            _materialize_sections(sid, row_index)
+            state = storage.load_generation_state(sid, row_index) or {}
+            _PART_MAKERS[part.kind](sid, row_index, part, state, tokens)
+        if key != "critical" or part is None:
+            with sm.lock_for(sid, row_index):
+                storage.clear_job(sid, row_index, key)
+    except Exception as e:
+        logger.exception("generating part %s failed for %s/%s", key, sid, row_index)
+        with sm.lock_for(sid, row_index):
+            storage.save_job(sid, row_index, key, {
+                "status": sm.PartStatus.ERROR.value,
+                "error": str(e) or "This part could not be generated. Try again.",
+                "tokens": dict(tokens)})
+    finally:
+        llm.clear_usage_callback()
+        _add_tokens(sid, row_index, tokens)
+        sm.finish_part(sid, row_index, key, run_id)
+
+
+def _start_part_thread(sid: str, row_index: int, key: str, run_id: str) -> None:
+    threading.Thread(target=_run_part, args=(sid, row_index, key, run_id),
+                     daemon=True).start()
+
+
 def _generate_one_section(sid: str, row_index: int, paper: dict, section: dict,
                           idx: int, usage_callback, save_section) -> None:
     """Generate one AI preparation section in a worker thread.
@@ -288,33 +615,16 @@ def _generate_one_section(sid: str, row_index: int, paper: dict, section: dict,
         if sm.status_of(current) is sm.GenerationStatus.PAUSED:
             return
         content = llm.generate_preparation_section_content(paper, title, section.get("other_titles"))
-        save_section(idx, {"title": title, "content": content})
-    finally:
-        llm.clear_usage_callback()
-
-
-def _generate_claims(sid: str, row_index: int, paper: dict, usage_callback,
-                     save_claims) -> None:
-    """Build the claim–evidence map in a worker thread, concurrently with the titles
-    request, and verify each claim's quote against the source text."""
-    state_lock = sm.lock_for(sid, row_index)
-    try:
-        llm.set_usage_callback(usage_callback)
-        with state_lock:
-            current = storage.load_generation_state(sid, row_index)
-        if sm.status_of(current) is sm.GenerationStatus.PAUSED:
-            return
-        claims = llm.generate_claim_map(paper)
-        verification = questions.verify_claims(claims, questions.SourceIndex(_source_text(paper)))
-        save_claims(claims, verification)
+        save_section(idx, {"title": title, "content": content,
+                           "made_by": llm.made_by(f"section-{idx}", "section")})
     finally:
         llm.clear_usage_callback()
 
 
 def _generate_closing(sid: str, row_index: int, paper: dict, section_titles: list[str],
-                      discussion: dict | None, usage_callback, save_closing) -> None:
-    """Generate the fixed sections and the executive briefing with a single request,
-    then verify the questions' quotes and render them."""
+                      usage_callback, save_closing) -> None:
+    """Generate the fixed sections (plain-language questions and the key take-away)
+    and the executive briefing with a single request."""
     state_lock = sm.lock_for(sid, row_index)
     try:
         llm.set_usage_callback(usage_callback)
@@ -322,20 +632,9 @@ def _generate_closing(sid: str, row_index: int, paper: dict, section_titles: lis
             current = storage.load_generation_state(sid, row_index)
         if sm.status_of(current) is sm.GenerationStatus.PAUSED:
             return
-        claims_record = storage.load_claims(sid, row_index) or {}
-        claims = claims_record.get("claims") or []
-        closing = llm.generate_preparation_closing(paper, section_titles, claims=claims,
-                                                   discussion=discussion)
-        finished = questions.finalize(closing["questions"], claims, _source_text(paper),
-                                      llm.has_rebuttals(discussion))
-        verification = {**finished["verification"], **(claims_record.get("verification") or {})}
-        sections = [
-            {"title": llm.FIXED_SECTION_TITLES[0], "content": finished["markdown"],
-             "questions": finished["items"]},
-            {"title": llm.FIXED_SECTION_TITLES[1], "content": closing["take_away"]},
-        ]
-        save_closing(sections, closing["short_briefing"], closing["prerequisites"],
-                     verification)
+        closing = llm.generate_preparation_closing(paper, section_titles)
+        save_closing(_closing_sections(closing), closing["short_briefing"],
+                     closing["prerequisites"])
     finally:
         llm.clear_usage_callback()
 
@@ -346,6 +645,8 @@ def rerender_questions(sid: str, row_index: int) -> bool:
     anything was rewritten. Refuses while a worker owns the guide."""
     if sm.run_active(sid, row_index):
         raise sm.InvalidTransition("Wait for this guide to finish before re-rendering it.")
+    if sm.parts_active(sid, row_index):
+        raise sm.InvalidTransition(sm.PARTS_BUSY_MESSAGE)
     with sm.lock_for(sid, row_index):
         state = storage.load_generation_state(sid, row_index) or {}
         index = len(state.get("section_titles") or [])
@@ -452,54 +753,27 @@ def _run_preparation(sid: str, row_index: int, query: str, row: dict,
         if sm.status_of(state) is sm.GenerationStatus.PAUSED:
             return
 
-        def _save_claims(claims, verification):
+        if not state.get("section_titles"):
+            sm.set_phase(sid, row_index, sm.GenerationPhase.TITLES)
+            section_titles = llm.generate_preparation_section_titles(paper)
             with state_lock:
-                storage.save_claims(sid, row_index, {"claims": claims,
-                                                     "verification": verification})
                 persisted = storage.load_generation_state(sid, row_index) \
                     or sm.new_preparation_state(query)
-                persisted["claims_done"] = True
+                persisted["status"] = (
+                    sm.GenerationStatus.PAUSED.value
+                    if sm.status_of(persisted) is sm.GenerationStatus.PAUSED
+                    else sm.GenerationStatus.RUNNING.value)
+                persisted["section_titles"] = section_titles
                 persisted["completed_requests"] = persisted.get("completed_requests", 0) + 1
-                with tokens_lock:
-                    persisted["tokens"] = dict(tokens)
-                persisted["duration_seconds"] = time.monotonic() - started
                 storage.save_generation_state(sid, row_index, persisted)
-
-        # The closing request needs the claim map; a guide whose closing already ran
-        # (saved before claim maps existed) does not.
-        claims_needed = not state.get("claims_done") and not state.get("short_briefing")
-        if not state.get("section_titles") or claims_needed:
-            sm.set_phase(sid, row_index, sm.GenerationPhase.TITLES)
-        # The claim map does not depend on the section titles, so both requests run at
-        # once; the section pool below starts after both are saved.
-        with ThreadPoolExecutor(max_workers=1) as claims_pool:
-            claims_future = (claims_pool.submit(_generate_claims, sid, row_index, paper,
-                                                _on_usage, _save_claims)
-                             if claims_needed else None)
-            if not state.get("section_titles"):
-                section_titles = llm.generate_preparation_section_titles(paper)
-                with state_lock:
-                    persisted = storage.load_generation_state(sid, row_index) \
-                        or sm.new_preparation_state(query)
-                    persisted["status"] = (
-                        sm.GenerationStatus.PAUSED.value
-                        if sm.status_of(persisted) is sm.GenerationStatus.PAUSED
-                        else sm.GenerationStatus.RUNNING.value)
-                    persisted["section_titles"] = section_titles
-                    persisted["completed_requests"] = persisted.get("completed_requests", 0) + 1
-                    storage.save_generation_state(sid, row_index, persisted)
-                    state = persisted
-            else:
-                section_titles = state["section_titles"]
-            if claims_future is not None:
-                claims_future.result()
+                state = persisted
+        else:
+            section_titles = state["section_titles"]
 
         sm.set_phase(sid, row_index, sm.GenerationPhase.SECTIONS)
         with state_lock:
             state = storage.load_generation_state(sid, row_index) or state
             state["total_requests"] = sm.total_requests(len(section_titles))
-            if not claims_needed and not state.get("claims_done"):
-                state["claims_done"] = True
             if sm.status_of(state) is not sm.GenerationStatus.PAUSED:
                 state["status"] = sm.GenerationStatus.RUNNING.value
             state["tokens"] = dict(tokens)
@@ -519,38 +793,17 @@ def _run_preparation(sid: str, row_index: int, query: str, row: dict,
             state["duration_seconds"] = time.monotonic() - started
             storage.save_generation_state(sid, row_index, state)
 
-        def _save_section(idx, section):
-            with state_lock:
-                state = storage.load_generation_state(sid, row_index) \
-                    or sm.new_preparation_state(query)
-                storage.save_section(sid, row_index, idx, section)
-                done = sm.normalize_section_done(state, section_count)
-                done[idx] = True
-                state["completed_requests"] = sm.completed_requests(
-                    done, ai_count, bool(state.get("claims_done")))
-                with tokens_lock:
-                    state["tokens"] = dict(tokens)
-                state["duration_seconds"] = time.monotonic() - started
-                storage.save_generation_state(sid, row_index, state)
+        def _touch(state):
+            with tokens_lock:
+                state["tokens"] = dict(tokens)
+            state["duration_seconds"] = time.monotonic() - started
 
-        def _save_closing(sections, short_briefing, prerequisites, verification):
-            with state_lock:
-                state = storage.load_generation_state(sid, row_index) \
-                    or sm.new_preparation_state(query)
-                for offset, section in enumerate(sections):
-                    storage.save_section(sid, row_index, ai_count + offset, section)
-                done = sm.normalize_section_done(state, section_count)
-                for i in range(ai_count, section_count):
-                    done[i] = True
-                state["short_briefing"] = short_briefing
-                state["prerequisites"] = prerequisites
-                state["quote_verification"] = verification
-                state["completed_requests"] = sm.completed_requests(
-                    done, ai_count, bool(state.get("claims_done")))
-                with tokens_lock:
-                    state["tokens"] = dict(tokens)
-                state["duration_seconds"] = time.monotonic() - started
-                storage.save_generation_state(sid, row_index, state)
+        def _save_section(idx, section):
+            _record_section(sid, row_index, idx, section, ai_count, _touch)
+
+        def _save_closing(sections, short_briefing, prerequisites):
+            _record_closing(sid, row_index, sections, short_briefing, prerequisites,
+                            ai_count, _touch)
 
         with ThreadPoolExecutor(max_workers=4) as pool:
             futures = []
@@ -563,7 +816,7 @@ def _run_preparation(sid: str, row_index: int, query: str, row: dict,
                                            idx, _on_usage, _save_section))
             if not (all(state["section_done"][ai_count:]) and state.get("short_briefing")):
                 futures.append(pool.submit(_generate_closing, sid, row_index, paper, section_titles,
-                                           discussion, _on_usage, _save_closing))
+                                           _on_usage, _save_closing))
             for future in futures:
                 future.result()
 
@@ -572,17 +825,8 @@ def _run_preparation(sid: str, row_index: int, query: str, row: dict,
         if sm.status_of(state) is sm.GenerationStatus.PAUSED:
             return
 
-        record = {
-            "generated_at": datetime.now(timezone.utc).isoformat(),
-            "source": source,
-            "short_briefing": state.get("short_briefing", ""),
-            "prerequisites": state.get("prerequisites", ""),
-            "sections": storage.load_sections(sid, row_index),
-            "quote_verification": state.get("quote_verification") or {},
-            "tokens": dict(tokens),
-            "duration_seconds": time.monotonic() - started,
-        }
-        storage.save_preparation(sid, row_index, record)
+        storage.save_preparation(sid, row_index, _final_record(
+            sid, row_index, state, tokens, time.monotonic() - started))
         with state_lock:
             state = storage.load_generation_state(sid, row_index) or state
             state["tokens"] = dict(tokens)
@@ -630,7 +874,8 @@ async def _prepare_start(request: Request, sid: str, row_index: int,
     return RedirectResponse(f"/prepare/{sid}/{row_index}", status_code=303)
 
 
-def _summary_context(preparation: dict) -> str:
+def _summary_context(preparation: dict, critical: dict | None = None,
+                     claims: list[dict] | None = None) -> str:
     parts = []
     briefing = (preparation.get("short_briefing") or "").strip()
     if briefing:
@@ -643,6 +888,10 @@ def _summary_context(preparation: dict) -> str:
         if not content:
             continue
         parts.append(f"### {section.get('title') or 'Section'}\n\n{content}")
+    if (critical or {}).get("status") == sm.PartStatus.COMPLETE.value \
+            and critical.get("items"):
+        parts.append("### Critical questions\n\n" + questions.rerender(critical["items"],
+                                                                       claims or []))
     return "\n\n".join(parts)
 
 
@@ -660,7 +909,9 @@ def _build_chat_context(sid: str, row_index: int, preparation: dict | None,
         if (preparation or {}).get("source", {}).get("paper_text_truncated"):
             parts.append("(The paper text was truncated before analysis.)")
     if use_summary and preparation is not None:
-        summary = _summary_context(preparation)
+        summary = _summary_context(
+            preparation, storage.load_critical(sid, row_index),
+            (storage.load_claims(sid, row_index) or {}).get("claims"))
         if summary:
             parts.append("## Generated preparation summary\n\n" + summary)
     for link in links:
@@ -730,6 +981,26 @@ async def prepare_clear(request: Request, sid: str, row_index: int):
         return await _prepare_response(request, sid, row_index, status_code=409,
                                        error=str(exc))
     return RedirectResponse(f"/prepare/{sid}/{row_index}", status_code=303)
+
+
+@app.post("/prepare/{sid}/{row_index}/parts/{key}")
+async def prepare_part(request: Request, sid: str, row_index: int, key: str):
+    """Generate one missing part of the guide (see ``app.parts``)."""
+    _, row, error = await _load_prepare_row(sid, row_index)
+    if error is None and not parts.is_known_key(key):
+        error = "That part of the guide does not exist."
+    if error is not None:
+        return templates.TemplateResponse(
+            request=request, name="error.html", status_code=404,
+            context={"message": error})
+    sm.reconcile(sid, row_index)
+    try:
+        run_id, part = sm.begin_part(sid, row_index, key)
+    except sm.InvalidTransition as exc:
+        return await _prepare_response(request, sid, row_index, status_code=409,
+                                       error=str(exc))
+    _start_part_thread(sid, row_index, key, run_id)
+    return RedirectResponse(f"/prepare/{sid}/{row_index}#{part.anchor}", status_code=303)
 
 
 @app.post("/prepare/{sid}/{row_index}/pause")

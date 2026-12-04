@@ -1,0 +1,1 @@
+offer questions a non-specialist could comfortably ask about the paper's motivation, assumptions, results, and limitations, such as what would change if an assumption failed or how the findings apply in practice; phrase each in plain language and put each question on its own Markdown list item ("- question").

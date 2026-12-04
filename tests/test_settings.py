@@ -1,6 +1,7 @@
 import json
 from types import SimpleNamespace
 
+import httpx
 import openai
 import pytest
 from fastapi.testclient import TestClient
@@ -191,7 +192,8 @@ def test_connection_test_reports_success_and_failure_reasons(monkeypatch):
     def unauthorized(base_url, api_key):
         raise openai.AuthenticationError(
             "Error code: 401",
-            response=SimpleNamespace(status_code=401, headers={}, request=object()),
+            response=httpx.Response(
+                401, request=httpx.Request("GET", "https://api.example/v1/models")),
             body={"error": {"message": "Incorrect API key provided."}})
 
     monkeypatch.setattr(llm_mod, "list_models", unauthorized)

@@ -90,6 +90,8 @@
   .prep-section:not([open]) > summary { margin-bottom: var(--s2); }
   .prep-section h3 { font-size: var(--step-1); }
   .prep-section.is-pending h3 { color: var(--ink-muted); }
+  .part-form { display: flex; flex-wrap: wrap; align-items: center; gap: var(--s2) var(--s3); margin: var(--s2) 0; }
+  .part-form .field-hint { margin: 0; }
   .prep-section.is-pending .muted { font-size: var(--step--1); display: flex; gap: var(--s2); align-items: center; margin: var(--s2) 0; }
 
   /* State callouts */
@@ -169,6 +171,7 @@
 {% set ns = namespace(done=0) %}
 {% for title in section_titles %}{% if title in done_titles %}{% set ns.done = ns.done + 1 %}{% endif %}{% endfor %}
 {% set q_count = questions.count if questions else none %}
+{% set worker_live = parts.worker_live %}
 
 {% macro url_field(field_id, form_kind, autofocus=False) %}
   <label for="{{ field_id }}">arXiv or PDF URL / ID <span class="muted">(optional)</span></label>
@@ -222,6 +225,32 @@
 {% endif %}
 {% endmacro %}
 
+{# One missing part of the guide (app/parts.py): its running/failed job, or a button. #}
+{% macro part_action(key, intro="") %}
+{% set item = parts["items"].get(key) %}
+{% if item %}
+<div class="part-action" id="part-{{ key }}">
+  {% if item.status == "running" %}
+  <p role="status" class="muted"><span class="spinner" aria-hidden="true"></span>Generating {{ item.part.label }}…</p>
+  {% else %}
+    {% if item.status == "error" %}<p class="alert-error" role="alert">{{ item.error }}</p>{% elif intro %}<p class="muted">{{ intro }}</p>{% endif %}
+    {% if item.can_start %}
+    <form action="/prepare/{{ sid }}/{{ row_index }}/parts/{{ key }}" method="post" class="inline-form part-form">
+      <button type="submit" class="secondary small" id="part-btn-{{ key }}">{{ "Try again" if item.status == "error" else item.part.button }}</button>
+      <span class="field-hint">{{ item.part.requests }} AI request{{ "s" if item.part.requests != 1 }}{% if item.refetch %} · re-fetches the paper first{% endif %}</span>
+    </form>
+    {% elif parts.worker_live %}
+    <p class="field-hint">Available once the current generation stops.</p>
+    {% elif not parts.buildable %}
+    <p class="field-hint">The paper text was not saved and its source is unknown; regenerate the guide to make this.</p>
+    {% else %}
+    <p class="field-hint">Available once the related part being generated finishes.</p>
+    {% endif %}
+  {% endif %}
+</div>
+{% endif %}
+{% endmacro %}
+
 <div class="prep-layout">
 <header class="prep-head" data-guide-state="{{ guide_status }}" data-generation-status="{{ state.status if state else 'missing' }}">
   <a class="back-link" href="/session/{{ sid }}">&larr; Back to session</a>
@@ -263,7 +292,7 @@
 {% elif is_interrupted %}
 <section class="callout warn state-callout" aria-labelledby="state-title">
   <h2 class="callout-title" id="state-title">Interrupted</h2>
-  <p role="status">Generation was interrupted when the server restarted. Resume to continue.</p>
+  <p role="status">Generation was interrupted when the server restarted. Resume to continue, or generate the missing parts one at a time below.</p>
   <p class="muted">Finished sections are kept; only the missing ones are requested again.</p>
   {{ progress() }}
   {% if actions.resume %}
@@ -278,7 +307,7 @@
 {% elif is_paused %}
 <section class="callout warn state-callout" aria-labelledby="state-title">
   <h2 class="callout-title" id="state-title">Paused</h2>
-  <p role="status">No new AI requests start until you resume. Requests that were already running finish and are saved.</p>
+  <p role="status">No new AI requests start until you resume. Requests that were already running finish and are saved. Once they have, you can also generate the missing parts one at a time below.</p>
   {{ progress() }}
   {% if actions.resume %}
   <div class="row-actions">
@@ -299,7 +328,7 @@
 {% elif guide_status == "partial" %}
 <section class="callout warn state-callout" aria-labelledby="state-title">
   <h2 class="callout-title" id="state-title">Incomplete guide</h2>
-  <p role="status">This guide is incomplete: {{ guide_sections|length }} of {{ total_sections }} sections were saved. Regenerate to finish it.</p>
+  <p role="status">This guide is incomplete: {{ guide_sections|length }} of {{ total_sections }} sections were saved. Generate the missing parts below, or regenerate the whole guide.</p>
   {% if actions.regenerate %}{{ regenerate_form() }}{% endif %}
 </section>
 {% endif %}
@@ -309,6 +338,7 @@
   <nav class="guide-nav" aria-label="Guide contents">
     <ul>
       <li><a class="nav-questions" href="#questions">Questions{% if q_count %} <span class="count">{{ q_count }}</span>{% endif %}</a></li>
+      <li><a href="#critical">Critical questions{% if critical.count %} <span class="count">{{ critical.count }}</span>{% endif %}</a></li>
       <li><a href="#takeaway">Take-away</a></li>
       {% if has_content and preparation.short_briefing %}<li><a href="#briefing">Briefing</a></li>{% endif %}
       {% if has_content and preparation.prerequisites %}<li><a href="#background">Background</a></li>{% endif %}
@@ -329,19 +359,42 @@
     <section class="guide-block" id="questions" aria-labelledby="questions-title" tabindex="-1">
       <div class="block-head">
         <h2 id="questions-title">Questions to ask the speaker</h2>
-        {% if questions and questions.cards %}
+        {% if questions and questions.kind == "plain" %}
         <div class="q-tools">
           <button type="button" class="secondary small" id="copy-questions">Copy questions</button>
           <p id="copy-status" role="status"></p>
         </div>
         {% endif %}
       </div>
-      {% if questions and questions.cards %}
-        {% if questions.flagged %}
+      {% if questions and questions.kind == "plain" %}
+        <div class="prose q-plain">{{ questions.section.content | markdown }}</div>
+      {% elif worker_live %}
+        <div class="placeholder">
+          <p>The questions are written in the last step, once the sections below are done.</p>
+          <span class="skeleton mid" aria-hidden="true"></span><span class="skeleton short" aria-hidden="true"></span>
+        </div>
+      {% elif parts["items"].closing or parts["items"]["plain-questions"] %}
+        <div class="placeholder">
+          {% if questions and questions.legacy %}<p>This guide was made before plain-language questions were added; its earlier questions are under <a href="#critical">Critical questions</a>.</p>{% endif %}
+          {{ part_action("closing") }}{{ part_action("plain-questions") }}
+        </div>
+      {% else %}
+        <div class="placeholder"><p>This guide has no questions yet. Regenerate it to add them.</p></div>
+      {% endif %}
+    </section>
+
+    {# ---------- 1b. Critical questions (on request) ---------- #}
+    <section class="guide-block" id="critical" aria-labelledby="critical-title" tabindex="-1">
+      <div class="block-head">
+        <h2 id="critical-title">Critical questions</h2>
+        {% if critical.cards and critical.has_rebuttals %}<p class="block-note">Goes past the authors' OpenReview rebuttal</p>{% endif %}
+      </div>
+      {% if critical.cards %}
+        {% if critical.flagged %}
         <p class="q-warning" role="note">None of these quotes could be matched word for word in the paper text. Check them before relying on the questions.</p>
         {% endif %}
         <ol class="q-list">
-          {% for q in questions.cards %}
+          {% for q in critical.cards %}
           <li class="q-card" id="q-{{ q.number }}">
             <span class="q-num" aria-hidden="true">{{ q.number }}</span>
             <div>
@@ -349,7 +402,7 @@
               <p class="q-meta">
                 <span class="badge plain">{{ q.tag_label }}</span>
                 {% if q.claim_ids %}<span>targets {{ q.claim_ids | join(", ") }}</span>{% endif %}
-                {% if q.unverified and not questions.flagged %}<span class="badge warn">Quote not verified</span>{% endif %}
+                {% if q.unverified and not critical.flagged %}<span class="badge warn">Quote not verified</span>{% endif %}
               </p>
               <details class="q-evidence" id="q-{{ q.number }}-evidence">
                 <summary>Evidence and follow-ups<span class="visually-hidden"> for question {{ q.number }}</span></summary>
@@ -370,15 +423,8 @@
           </li>
           {% endfor %}
         </ol>
-      {% elif questions %}
-        <div class="prose">{{ questions.section.content | markdown }}</div>
-      {% elif is_active or is_interrupted %}
-        <div class="placeholder">
-          <p>The questions are written in the last step, once the sections below are done.</p>
-          <span class="skeleton mid" aria-hidden="true"></span><span class="skeleton short" aria-hidden="true"></span>
-        </div>
       {% else %}
-        <div class="placeholder"><p>This guide has no questions yet. Regenerate it to add them.</p></div>
+        {{ part_action("critical", "Sharper, referee-style questions that test whether the evidence supports the paper's main claims. Each rests on a quote checked against the paper, and when the paper has OpenReview reviews they go past what the authors already answered in their rebuttal. Optional: they can come across as adversarial in a student seminar.") }}
       {% endif %}
     </section>
 
@@ -387,8 +433,10 @@
       <div class="block-head"><h2 id="takeaway-title">Key take-away</h2></div>
       {% if takeaway %}
       <div class="takeaway prose">{{ takeaway.content | markdown }}</div>
-      {% elif is_active or is_interrupted %}
+      {% elif worker_live %}
       <div class="placeholder"><p>Written in the last step, with the questions.</p><span class="skeleton mid" aria-hidden="true"></span></div>
+      {% elif parts["items"].closing %}
+      <div class="placeholder"><p>Written together with the <a href="#questions">questions above</a>.</p></div>
       {% else %}
       <div class="placeholder"><p>No take-away was saved for this guide.</p></div>
       {% endif %}
@@ -422,10 +470,14 @@
       </details>
       {% endfor %}
       {% for title in section_titles %}{% if title not in done_titles %}
-      <section class="prep-section is-pending" aria-label="{{ title }} (not written yet)">
+      <section class="prep-section is-pending" id="pending-{{ loop.index0 }}" aria-label="{{ title }} (not written yet)">
         <h3>{{ title }}</h3>
+        {% if worker_live %}
         <p class="muted">{% if is_running %}<span class="spinner" aria-hidden="true"></span>Being written…{% else %}Not written yet{% endif %}</p>
         <span class="skeleton mid" aria-hidden="true"></span>
+        {% else %}
+        {{ part_action("section-" ~ loop.index0) }}
+        {% endif %}
       </section>
       {% endif %}{% endfor %}
       {% if not reading and not section_titles %}<p class="muted">No sections were saved for this guide.</p>{% endif %}
@@ -477,7 +529,7 @@
   {% else %}
   <p>Generate a guide for this talk. It takes about two minutes and gives you, in this order:</p>
   <ul>
-    <li><strong>questions to ask the speaker</strong>, each with the quote it rests on,</li>
+    <li><strong>questions to ask the speaker</strong>, in plain language,</li>
     <li>the key take-away and a short briefing,</li>
     <li>background and section-by-section notes on the paper.</li>
   </ul>
@@ -517,7 +569,7 @@
   </div>
 </div>
 
-{% if is_active %}
+{% if is_active or parts.running %}
 <script>
 (function () {
   var statusUrl = "/prepare/{{ sid }}/{{ row_index }}/status";
@@ -560,7 +612,7 @@
         version = s.version;
         var work = changed ? swap() : Promise.resolve();
         return work.then(function () {
-          if (!s.active) clearInterval(timer);
+          if (!s.active && !s.parts_running) clearInterval(timer);
         });
       })
       .catch(function () {})
@@ -604,13 +656,14 @@
     var status = document.getElementById("copy-status");
     if (!btn) return;
     btn.addEventListener("click", function () {
-      var text = Array.prototype.map.call(document.querySelectorAll(".q-card .q-text"), function (p, i) {
-        return (i + 1) + ". " + p.textContent.trim();
+      var items = document.querySelectorAll("#questions .q-plain > ul > li, #questions .q-plain > ol > li");
+      var text = Array.prototype.map.call(items, function (li, i) {
+        return (i + 1) + ". " + li.textContent.trim();
       }).join("\n\n");
       var title = document.querySelector(".paper-title");
       if (title) text = "Questions for: " + title.textContent.trim() + "\n\n" + text;
       var done = function (ok) {
-        status.textContent = ok ? "Copied " + document.querySelectorAll(".q-card").length + " questions." : "Copy failed. Select the questions and copy them instead.";
+        status.textContent = ok ? "Copied " + items.length + " questions." : "Copy failed. Select the questions and copy them instead.";
         status.style.color = ok ? "" : "var(--bad)";
       };
       if (navigator.clipboard && window.isSecureContext) {

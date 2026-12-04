@@ -105,6 +105,15 @@ def save_section(sid: str, row_index: int, section_index: int, section: dict) ->
     _write_json(sections_dir / f"{section_index}.json", section)
 
 
+def load_indexed_sections(sid: str, row_index: int) -> dict[int, dict]:
+    """Saved sections keyed by their file index (``section_done`` position)."""
+    sections_dir = _dir(sid) / "preparation" / f"{row_index}.sections"
+    if not sections_dir.is_dir():
+        return {}
+    return {int(p.stem): json.loads(p.read_text())
+            for p in sections_dir.glob("*.json") if p.stem.isdigit()}
+
+
 def load_sections(sid: str, row_index: int) -> list[dict]:
     sections_dir = _dir(sid) / "preparation" / f"{row_index}.sections"
     if not sections_dir.is_dir():
@@ -184,6 +193,70 @@ def clear_claims(sid: str, row_index: int) -> None:
     path = _dir(sid) / "preparation" / f"{row_index}.claims.json"
     if path.is_file():
         path.unlink()
+
+
+def save_critical(sid: str, row_index: int, record: dict) -> None:
+    """The on-request critical questions: ``status``, ``error``, ``items``,
+    ``verification``, ``tokens`` and timing."""
+    _write_json(_preparation_dir(sid, row_index) / f"{row_index}.critical.json", record)
+
+
+def load_critical(sid: str, row_index: int) -> dict | None:
+    path = _dir(sid) / "preparation" / f"{row_index}.critical.json"
+    if not path.is_file():
+        return None
+    return json.loads(path.read_text())
+
+
+def clear_critical(sid: str, row_index: int) -> None:
+    path = _dir(sid) / "preparation" / f"{row_index}.critical.json"
+    if path.is_file():
+        path.unlink()
+
+
+# On-request part jobs (``app.parts``). The critical part keeps its status inside its
+# content file (``<row>.critical.json``); every other part has a small status file
+# ``<row>.job.<key>.json`` that exists only while running or after a failure.
+
+def _job_path(sid: str, row_index: int, key: str) -> Path:
+    if key == "critical":
+        return _dir(sid) / "preparation" / f"{row_index}.critical.json"
+    return _dir(sid) / "preparation" / f"{row_index}.job.{key}.json"
+
+
+def save_job(sid: str, row_index: int, key: str, record: dict) -> None:
+    _preparation_dir(sid, row_index)
+    _write_json(_job_path(sid, row_index, key), record)
+
+
+def load_jobs(sid: str, row_index: int) -> dict[str, dict]:
+    """Every part job record for this guide, keyed by part key."""
+    prep_dir = _dir(sid) / "preparation"
+    jobs = {}
+    if not prep_dir.is_dir():
+        return jobs
+    prefix = f"{row_index}.job."
+    for path in prep_dir.glob(f"{row_index}.job.*.json"):
+        jobs[path.name[len(prefix):-len(".json")]] = json.loads(path.read_text())
+    critical = load_critical(sid, row_index)
+    if critical is not None:
+        jobs["critical"] = critical
+    return jobs
+
+
+def clear_job(sid: str, row_index: int, key: str) -> None:
+    path = _job_path(sid, row_index, key)
+    if path.is_file():
+        path.unlink()
+
+
+def clear_jobs(sid: str, row_index: int) -> None:
+    """Remove every part job record, including the critical questions."""
+    prep_dir = _dir(sid) / "preparation"
+    if prep_dir.is_dir():
+        for path in prep_dir.glob(f"{row_index}.job.*.json"):
+            path.unlink()
+    clear_critical(sid, row_index)
 
 
 def save_chat(sid: str, row_index: int, chat: dict) -> None:

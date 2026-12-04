@@ -1,3 +1,4 @@
+import hashlib
 import html
 import json
 import logging
@@ -161,10 +162,38 @@ def parse_schedule(text: str, assume_year: int | None = None) -> dict:
 
 PREPARATION_SYSTEM_PROMPT = load_prompt("preparation_sections.md")
 PREPARATION_SECTION_SYSTEM_PROMPT = load_prompt("preparation_section.md")
-PREPARATION_CLOSING_SYSTEM_PROMPT = load_prompt("preparation_closing.md")
+# Plain-language questions: one guidance paragraph shared word for word by the closing
+# request and the standalone plain-questions request.
+PLAIN_QUESTIONS_GUIDANCE = load_prompt("preparation_plain_questions.md")
+PREPARATION_CLOSING_SYSTEM_PROMPT = load_prompt("preparation_closing.md").replace(
+    "{plain_questions}", PLAIN_QUESTIONS_GUIDANCE)
+PREPARATION_PLAIN_QUESTIONS_SYSTEM_PROMPT = load_prompt(
+    "preparation_plain_questions_task.md").replace("{plain_questions}", PLAIN_QUESTIONS_GUIDANCE)
 PREPARATION_COMMON_PROMPT = load_prompt("preparation_common.md")
 PREPARATION_CLAIMS_SYSTEM_PROMPT = load_prompt("preparation_claims.md")
+PREPARATION_CRITICAL_SYSTEM_PROMPT = load_prompt("preparation_critical.md")
 CHAT_SYSTEM_PROMPT = load_prompt("preparation_chat.md")
+
+
+def prompt_fingerprint(task_prompt: str) -> str:
+    """Short hash of the shared preparation prompt plus one task prompt."""
+    digest = hashlib.sha1((PREPARATION_COMMON_PROMPT + "\n" + task_prompt).encode("utf-8"))
+    return digest.hexdigest()[:8]
+
+
+_PART_PROMPTS = {
+    "section": lambda: PREPARATION_SECTION_SYSTEM_PROMPT,
+    "closing": lambda: PREPARATION_CLOSING_SYSTEM_PROMPT,
+    "plain-questions": lambda: PREPARATION_PLAIN_QUESTIONS_SYSTEM_PROMPT,
+    "critical": lambda: PREPARATION_CRITICAL_SYSTEM_PROMPT,
+}
+
+
+def made_by(part_key: str, kind: str) -> dict:
+    """Provenance stored with every generated output: which part made it, with which
+    prompt version and model."""
+    return {"part": part_key, "prompt": prompt_fingerprint(_PART_PROMPTS[kind]()),
+            "model": get_settings().llm_model}
 
 
 def _preparation_user_message(paper: dict) -> str:
@@ -368,7 +397,8 @@ DISCUSSION_TEXT_LIMIT = 40_000
 
 
 def format_discussion(discussion: dict | None, limit: int = DISCUSSION_TEXT_LIMIT) -> str:
-    """Reviews, author responses and meta-reviews as plain text for the closing task."""
+    """Reviews, author responses and meta-reviews as plain text for the critical
+    questions task."""
     if not discussion or not discussion.get("available"):
         return ""
     parts = []
@@ -398,14 +428,35 @@ def generate_claim_map(paper: dict) -> list[dict]:
     return claims[:12]
 
 
-def generate_preparation_closing(paper: dict, other_titles: list[str] | None = None,
-                                 claims: list[dict] | None = None,
-                                 discussion: dict | None = None) -> dict:
+def _markdown_list(value):
+    """Tolerate a JSON list of question strings instead of a Markdown list."""
+    if isinstance(value, list):
+        return "\n".join(f"- {item.strip()}" for item in value
+                         if isinstance(item, str) and item.strip())
+    return value
+
+
+def generate_plain_questions(paper: dict, other_titles: list[str] | None = None) -> str:
+    """Only the plain-language questions, for guides that lack them. Uses the same
+    guidance as the closing request and shares the common prefix."""
+    user = _preparation_user_message(paper)
+    extra = ""
+    if other_titles:
+        extra = ("\n\nThe other sections of this guide are: "
+                 f"{', '.join(other_titles)}. You may reference them, but do not repeat "
+                 "their material.")
+    data = _chat_json(PREPARATION_PLAIN_QUESTIONS_SYSTEM_PROMPT, user, temperature=0.2,
+                      extra=extra)
+    value = _markdown_list(data.get("questions"))
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError("LLM preparation response is missing questions.")
+    return value.strip()
+
+
+def generate_preparation_closing(paper: dict, other_titles: list[str] | None = None) -> dict:
     """Write the fixed sections and the executive briefing in one request.
 
-    The claim map and the OpenReview discussion are appended after the task, so the
-    system prompt and paper text stay a shared prefix. Returns ``questions`` (a list of
-    raw question dicts, checked and rendered by :mod:`app.questions`), ``take_away``,
+    Returns ``questions`` (plain-language questions as a Markdown list), ``take_away``,
     ``short_briefing`` and ``prerequisites``."""
     user = _preparation_user_message(paper)
     extra = ""
@@ -413,24 +464,10 @@ def generate_preparation_closing(paper: dict, other_titles: list[str] | None = N
         extra = ("\n\nThe other sections of this guide are: "
                  f"{', '.join(other_titles)}. You may reference them, but do not repeat "
                  "their material.")
-    if claims:
-        compact = [{key: claim.get(key) for key in
-                    ("id", "claim", "artifact", "quote", "location", "assumptions")}
-                   for claim in claims]
-        extra += "\n\nClaim–evidence map (JSON):\n" + json.dumps(compact, ensure_ascii=False)
-    discussion_text = format_discussion(discussion)
-    if discussion_text:
-        extra += ("\n\nReviewer discussion from OpenReview"
-                  + (" (with author responses)" if has_rebuttals(discussion) else "")
-                  + ":\n\n" + discussion_text)
     data = _chat_json(PREPARATION_CLOSING_SYSTEM_PROMPT, user, temperature=0.2, extra=extra)
     result = {}
-    raw_questions = data.get("questions")
-    if not isinstance(raw_questions, list) or not any(isinstance(q, dict) for q in raw_questions):
-        raise ValueError("LLM preparation response is missing questions.")
-    result["questions"] = [q for q in raw_questions if isinstance(q, dict)]
-    for key in ("take_away", "short_briefing"):
-        value = data.get(key)
+    for key in ("questions", "take_away", "short_briefing"):
+        value = _markdown_list(data.get(key)) if key == "questions" else data.get(key)
         if not isinstance(value, str) or not value.strip():
             raise ValueError(f"LLM preparation response is missing {key}.")
         result[key] = value.strip()
@@ -439,7 +476,31 @@ def generate_preparation_closing(paper: dict, other_titles: list[str] | None = N
     return result
 
 
-def generate_preparation(paper: dict, on_section=None, discussion: dict | None = None) -> dict:
+def generate_critical_questions(paper: dict, claims: list[dict],
+                                discussion: dict | None = None) -> list[dict]:
+    """Claim-targeted discussant questions, generated on request.
+
+    The claim map and the OpenReview discussion are appended after the task, so the
+    system prompt and paper text stay the shared prefix. Returns raw question dicts,
+    checked and rendered by :mod:`app.questions`."""
+    user = _preparation_user_message(paper)
+    compact = [{key: claim.get(key) for key in
+                ("id", "claim", "artifact", "quote", "location", "assumptions")}
+               for claim in claims]
+    extra = "\n\nClaim–evidence map (JSON):\n" + json.dumps(compact, ensure_ascii=False)
+    discussion_text = format_discussion(discussion)
+    if discussion_text:
+        extra += ("\n\nReviewer discussion from OpenReview"
+                  + (" (with author responses)" if has_rebuttals(discussion) else "")
+                  + ":\n\n" + discussion_text)
+    data = _chat_json(PREPARATION_CRITICAL_SYSTEM_PROMPT, user, temperature=0.2, extra=extra)
+    raw_questions = data.get("questions")
+    if not isinstance(raw_questions, list) or not any(isinstance(q, dict) for q in raw_questions):
+        raise ValueError("LLM response is missing critical questions.")
+    return [q for q in raw_questions if isinstance(q, dict)]
+
+
+def generate_preparation(paper: dict, on_section=None) -> dict:
     section_titles = generate_preparation_section_titles(paper)
     sections = []
     for title in section_titles:
@@ -448,15 +509,9 @@ def generate_preparation(paper: dict, on_section=None, discussion: dict | None =
         if on_section is not None:
             on_section(sections)
 
-    claims = generate_claim_map(paper)
-    source_text = paper.get("source_text") or paper.get("paper_text") or ""
-    questions.verify_claims(claims, questions.SourceIndex(source_text))
-    closing = generate_preparation_closing(paper, section_titles, claims, discussion)
-    finished = questions.finalize(closing["questions"], claims, source_text,
-                                  has_rebuttals(discussion))
-    sections.append({"title": FIXED_SECTION_TITLES[0], "content": finished["markdown"],
-                     "questions": finished["items"]})
-    sections.append({"title": FIXED_SECTION_TITLES[1], "content": closing["take_away"]})
+    closing = generate_preparation_closing(paper, section_titles)
+    for title, key in zip(FIXED_SECTION_TITLES, ("questions", "take_away")):
+        sections.append({"title": title, "content": closing[key]})
     if on_section is not None:
         on_section(sections)
 
@@ -464,6 +519,4 @@ def generate_preparation(paper: dict, on_section=None, discussion: dict | None =
         "short_briefing": closing["short_briefing"],
         "prerequisites": closing["prerequisites"],
         "sections": sections,
-        "claims": claims,
-        "quote_verification": finished["verification"],
     }
