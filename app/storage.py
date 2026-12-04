@@ -138,6 +138,54 @@ def clear_paper_text(sid: str, row_index: int) -> None:
         path.unlink()
 
 
+def _sources_dir(sid: str, row_index: int) -> Path:
+    return _dir(sid) / "preparation" / f"{row_index}.sources"
+
+
+def save_source_file(sid: str, row_index: int, name: str, data) -> None:
+    """Persist one raw source (LaTeX, full text, versions, OpenReview discussion) under
+    ``preparation/<row>.sources/``. ``.json`` names are written as JSON, others as text."""
+    sources_dir = _preparation_dir(sid, row_index) / f"{row_index}.sources"
+    sources_dir.mkdir(parents=True, exist_ok=True)
+    if name.endswith(".json"):
+        _write_json(sources_dir / name, data)
+    else:
+        _write_text(sources_dir / name, data)
+
+
+def load_source_file(sid: str, row_index: int, name: str):
+    path = _sources_dir(sid, row_index) / name
+    if not path.is_file():
+        return None
+    if name.endswith(".json"):
+        return json.loads(path.read_text())
+    return path.read_text(encoding="utf-8")
+
+
+def clear_sources(sid: str, row_index: int) -> None:
+    sources_dir = _sources_dir(sid, row_index)
+    if sources_dir.is_dir():
+        import shutil
+        shutil.rmtree(sources_dir)
+
+
+def save_claims(sid: str, row_index: int, claims: dict) -> None:
+    _write_json(_preparation_dir(sid, row_index) / f"{row_index}.claims.json", claims)
+
+
+def load_claims(sid: str, row_index: int) -> dict | None:
+    path = _dir(sid) / "preparation" / f"{row_index}.claims.json"
+    if not path.is_file():
+        return None
+    return json.loads(path.read_text())
+
+
+def clear_claims(sid: str, row_index: int) -> None:
+    path = _dir(sid) / "preparation" / f"{row_index}.claims.json"
+    if path.is_file():
+        path.unlink()
+
+
 def save_chat(sid: str, row_index: int, chat: dict) -> None:
     _write_json(_preparation_dir(sid, row_index) / f"{row_index}.chat.json", chat)
 

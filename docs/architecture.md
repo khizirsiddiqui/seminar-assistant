@@ -12,11 +12,14 @@ index (/) → POST /parse → /confirm/{sid}
 
 1. **Parse** — an uploaded file or pasted text is converted to text (`app/extract.py`, `app/document_parser.py`) and sent to the LLM in JSON mode (`app/llm.py::parse_schedule`). The parsed rows are persisted.
 2. **Generate** — the user selects rows; `app/ics.py::build_calendar` groups same-date rows into one `.ics` VEVENT. The selection and calendar are saved.
-3. **Prepare** — a background thread resolves the paper (arXiv search or direct URL), downloads/truncates the paper text, and:
-   - asks the LLM for section titles,
+3. **Prepare** — a background thread resolves the paper (arXiv search or direct URL), fetches its raw sources, and:
+   - for arXiv papers, reads the LaTeX e-print (main file with `\input`s inlined, comments and `\iffalse` blocks dropped, user macros expanded, appendices kept; `app/document_parser.py::latex_to_markdown`), falling back to the PDF; also fetches the version history (OAI-PMH `arXivRaw`),
+   - looks up an OpenReview forum (a link in the query, paper URL or arXiv comments, else a title search) and fetches its reviews, author responses and meta-reviews; without access it records why and continues,
+   - asks the LLM for section titles and, concurrently, for the **claim–evidence map** (claims with their supporting artifact, a verbatim quote, its location and stated/unstated assumptions),
    - appends two fixed sections (`Questions Worth Asking the Speaker`, `Key Take-Away`),
    - generates the AI sections concurrently (`ThreadPoolExecutor(max_workers=4)`),
-   - writes one closing request that produces the fixed sections and the executive briefing,
+   - writes one closing request that produces the fixed sections and the executive briefing; it receives the claim map and any reviewer discussion after the task,
+   - verifies each question's quote against the full source text (`app/questions.py`), drops questions whose quote is not found, renders the rest, and records the match rate,
    - saves each section individually and marks the state `complete` when done.
 
 ## State machines
@@ -35,13 +38,15 @@ Generation state lives in `preparation/<row_index>.state.json`:
 - `status` — `running` while sections are generated; `paused` when the user asks to pause (in-flight workers finish and save, not-yet-started workers skip before calling the LLM); `complete` once the final record is written; `error` with a user-facing `error` message.
 - `run_id` — set when a worker claims the guide; a persisted `running` state whose `run_id` has no live worker is reconciled to `paused` + `interrupted` so a restart cannot leave the page spinning forever.
 - `interrupted` — set by that reconciliation. An interrupted guide is not "active": it offers resume, regenerate and clear.
-- `phase` — `resolving`, `titles`, `sections`, `finishing`; drives the status line label.
+- `phase` — `resolving`, `titles` (titles and claim map), `sections`, `finishing`; drives the status line label.
 
 Bookkeeping fields:
 
 - `section_done` — one boolean per section, including the two fixed ones. Resume skips entries that are already `True`; the two fixed entries are set together by the closing request. Legacy `completed_sections` migrates on first read.
-- `completed_requests` — `1 + done AI sections + 1 if the closing request is done`.
-- `total_requests` — `1 + len(section_titles) + 1` (titles + AI sections + closing).
+- `claims_done` — the claim map is saved (`<row>.claims.json`); resume does not repeat it. A guide whose closing ran before claim maps existed skips it and counts it as done.
+- `completed_requests` — `1 + 1 if claims_done + done AI sections + 1 if the closing request is done` (`state.completed_requests`).
+- `total_requests` — `1 + 1 + len(section_titles) + 1` (titles + claim map + AI sections + closing; `state.total_requests`).
+- `quote_verification` — question and claim quote match rates, copied into the final record.
 
 Guide display status is derived with a fixed precedence: final `<row>.json` → `generated`; `error` → `failed`; `running`/`paused` → `interrupted` when flagged, else `fetching`/`paused`; `complete` without a final record or orphaned section files → `partial`; otherwise `pending`.
 
@@ -59,8 +64,19 @@ Resume flips the status back to `running` on a new thread that reuses `section_d
 
 - All LLM calls use an OpenAI-compatible client with `response_format={"type": "json_object"}`.
 - Token usage is reported through a `threading.local` callback (`llm.set_usage_callback` / `clear_usage_callback`). Worker threads must set/clear the callback themselves because `_usage_state` is thread-local.
-- Preparation calls share `PREPARATION_COMMON_PROMPT` + paper text as a common prefix; only the trailing task prompt varies (keeps provider prompt-prefix caches reusable).
-- arXiv lookups and fetches retry with backoff and surface friendly messages ("not a readable PDF") rather than raw tracebacks. Paper text is truncated to `PDF_TEXT_LIMIT = 100_000` characters (`app/arxiv.py`).
+- Preparation calls share `PREPARATION_COMMON_PROMPT` + paper text as a common prefix; only the trailing task prompt varies (keeps provider prompt-prefix caches reusable). The closing request's claim map and reviewer discussion come after its task prompt for the same reason.
+- arXiv lookups and fetches retry with backoff and surface friendly messages ("not a readable PDF") rather than raw tracebacks. arXiv IDs resolve through OAI-PMH (`oaipmh.arxiv.org`); only title searches, and IDs OAI cannot resolve, use the query API (`export.arxiv.org`), which throttles hard. Requests to it are spaced at least `ARXIV_API_MIN_INTERVAL_SECONDS = 3` apart across the process, and a 429 without `Retry-After` backs off 5/10/20/30 s. PDF text is truncated to `PDF_TEXT_LIMIT = 100_000` characters and LaTeX text to `LATEX_TEXT_LIMIT = 200_000` (`app/arxiv.py`); quotes are verified against the untruncated text.
+
+## Grounded questions
+
+The closing request returns structured questions: a taxonomy `tag` (`assumption`, `baseline`, `generalization`, `mechanism`, `limitation`, `prior-work`), the `claim_ids` it targets, a verbatim `quote` with its `location`, `why_it_matters`, the `decisive_answer` that would change a reader's view and, when the OpenReview discussion has author responses, `beyond_rebuttal`. `app/questions.py`:
+
+- checks each field and records problems in `issues` (unknown tag or claim IDs, missing fields, no `beyond_rebuttal` when rebuttals exist),
+- verifies quotes by string match on a normalised form (letters and digits only, bracketed citation markers removed, `...` splits ordered fragments) against the full source text, and separately flags exact matches,
+- drops unverified questions from the rendered section (they stay in the section's `questions` list with `dropped: true`); when no quote matches, it shows them all with a warning instead,
+- renders the kept questions as a numbered list with blockquoted quotes, which the bleach allowlist keeps.
+
+OpenReview access: the forum search works anonymously, but reading a forum's notes may require a verified client. Set `OPENREVIEW_TOKEN`, or `OPENREVIEW_USERNAME` and `OPENREVIEW_PASSWORD`, in `.env`.
 
 ## Chat about the paper
 

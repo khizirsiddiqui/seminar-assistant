@@ -2,32 +2,36 @@
 {% block title %}{{ meta.course_title if meta.course_title else (meta.source_filename or "Seminar session") }} · Seminar Assistant{% endblock %}
 {% block head %}
 <style>
-  .timeline { background: var(--surface); border: 2px solid var(--rule); border-radius: var(--r); margin: 0 0 var(--s4); }
-  .day { display: grid; grid-template-columns: 8rem minmax(0, 1fr); gap: var(--s4); padding: var(--s4) var(--s5); }
-  .day + .day { border-top: 2px solid var(--rule); }
-  .day-date { padding-top: .25rem; display: flex; flex-direction: column; gap: var(--s1); align-items: flex-start; }
-  .day-date .mono { color: var(--green-text); font-weight: 700; font-size: .85rem; }
-  .day.is-past .day-date .mono { color: var(--ink-2); }
-  .day.is-past .talk h3 { color: var(--ink-2); }
-  .day.is-next { background: var(--green-soft); }
+  .page-head h1 { font-size: var(--step-4); }
+  .lede { display: flex; flex-wrap: wrap; gap: var(--s1) var(--s4); color: var(--ink-muted); font-size: var(--step--1); align-items: center; overflow-wrap: anywhere; }
+  .next-jump { display: inline-flex; align-items: center; gap: var(--s2); min-height: 2.75rem; font-weight: 600; }
+  .list-head { display: flex; align-items: baseline; justify-content: space-between; gap: var(--s3); flex-wrap: wrap; margin-top: var(--s5); }
+  .timeline { border: var(--border) solid var(--rule); border-radius: var(--radius); margin: 0 0 var(--s4); }
+  .day { display: grid; grid-template-columns: 8.5rem minmax(0, 1fr); gap: var(--s4); padding: var(--s4) var(--s5); scroll-margin-top: calc(var(--header-h) + var(--s4)); }
+  .day + .day { border-top: var(--border) solid var(--rule); }
+  .day-date { padding-top: .2rem; display: flex; flex-direction: column; gap: var(--s1); align-items: flex-start; }
+  .day-date .mono { color: var(--ink); font-weight: 500; font-size: var(--step--1); }
+  .day.is-past { background: var(--surface); }
+  .day.is-next { background: var(--accent-soft); box-shadow: inset 4px 0 0 var(--accent); }
   .talks { display: flex; flex-direction: column; gap: var(--s4); min-width: 0; }
-  .talk { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: var(--s3); align-items: start; }
-  .talk h3 { font-size: 1.2rem; font-weight: 700; overflow-wrap: anywhere; }
-  .talk .who { color: var(--ink-2); font-size: .9rem; margin: var(--s1) 0 0; }
-  .lede { display: flex; flex-wrap: wrap; gap: var(--s1) var(--s4); color: var(--ink-2); font-size: .9rem; align-items: center; overflow-wrap: anywhere; }
+  .talk { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: var(--s2) var(--s4); align-items: start; }
+  .talk h3 { font-family: var(--font-prose); font-size: 1.125rem; font-weight: 600; line-height: 1.35; overflow-wrap: anywhere; }
+  .talk .who { color: var(--ink-muted); font-size: var(--step--1); margin: var(--s1) 0 0; }
+  .talk-action { display: flex; align-items: center; gap: var(--s2); justify-content: flex-end; flex-wrap: wrap; }
   .actions-bar { display: flex; gap: var(--s3); align-items: center; flex-wrap: wrap; margin-top: var(--s5); }
   .actions-bar .spacer { margin-left: auto; }
-  .button.prepare-fetching { background: var(--warn-soft); color: var(--warn); border-color: var(--warn); }
-  .button.prepare-fetching:hover { background: var(--warn-soft); color: var(--warn); border-color: var(--warn); filter: brightness(.95); }
-  .button.prepare-paused { background: var(--warn-soft); color: var(--warn); border-color: var(--warn); }
-  .button.prepare-paused:hover { background: var(--warn-soft); color: var(--warn); border-color: var(--warn); filter: brightness(.95); }
-  .button.prepare-failed { background: var(--bad-soft); color: var(--bad); border-color: var(--bad); }
-  .button.prepare-failed:hover { background: var(--bad-soft); color: var(--bad); border-color: var(--bad); filter: brightness(.95); }
-  .section-label { margin-top: var(--s5); }
+  .button.prepare-fetching { background: var(--paper); color: var(--accent-hover); border-color: var(--accent); }
+  .button.prepare-fetching:hover { background: var(--accent-soft); color: var(--accent-hover); }
+  .button.prepare-paused { background: var(--paper); color: var(--warn); border-color: var(--warn); }
+  .button.prepare-paused:hover { background: var(--warn-soft); color: var(--warn); border-color: var(--warn); }
+  .button.prepare-failed { background: var(--paper); color: var(--bad); border-color: var(--bad); }
+  .button.prepare-failed:hover { background: var(--bad-soft); color: var(--bad); border-color: var(--bad); }
+  .section-label { margin: 0; }
   @media (max-width: 600px) {
     .day { grid-template-columns: minmax(0, 1fr); gap: var(--s2); padding: var(--s4); }
     .day-date { padding-top: 0; flex-direction: row; align-items: center; gap: var(--s3); }
     .talk { grid-template-columns: minmax(0, 1fr); }
+    .talk-action { justify-content: flex-start; }
     .actions-bar .spacer { margin-left: 0; }
   }
 </style>
@@ -75,7 +79,7 @@
     {% if row.date != st.prev %}
       {% if st.open %}</div></div>{% endif %}
       {% set timing = row_states[loop.index0] %}
-      <div class="day{{ ' is-past' if timing == 'past' }}{{ ' is-next' if timing in ('next', 'today') }}"><div class="day-date"><span class="mono">{{ row.date }}</span>{% if timing == 'today' %}<span class="badge info">today</span>{% elif timing == 'next' %}<span class="badge info">next</span>{% elif timing == 'past' %}<span class="badge plain">past</span>{% endif %}</div><div class="talks">
+      <div class="day{{ ' is-past' if timing == 'past' }}{{ ' is-next' if timing in ('next', 'today') }}"{% if timing in ('next', 'today') %} id="next-talk"{% endif %}><div class="day-date"><span class="mono">{{ row.date }}</span>{% if timing == 'today' %}<span class="badge info">today</span>{% elif timing == 'next' %}<span class="badge info">next</span>{% elif timing == 'past' %}<span class="badge plain">past</span>{% endif %}</div><div class="talks">
       {% set st.open = True %}
     {% endif %}
     <div class="talk">
@@ -85,21 +89,30 @@
       </div>
       {% if with_prepare %}
       {% set prep_status = prepare_statuses[loop.index0] if prepare_statuses else "pending" %}
+      {% set for_paper %}<span class="visually-hidden"> guide for {{ row.paper }}</span>{% endset %}
+      <div class="talk-action">
       {% if prep_status == "generated" %}
-      <a class="button success small" href="/prepare/{{ sid }}/{{ loop.index0 }}" title="Guide ready" aria-label="Prepare guide for {{ row.paper }}">Prepare <span class="mono" aria-hidden="true">✓</span></a>
+      <span class="badge success">Guide ready</span>
+      <a class="button success small" href="/prepare/{{ sid }}/{{ loop.index0 }}">Open questions<span class="visually-hidden"> for {{ row.paper }}</span></a>
       {% elif prep_status == "fetching" %}
-      <a class="button prepare-fetching small" href="/prepare/{{ sid }}/{{ loop.index0 }}" title="Generating" aria-label="Prepare guide for {{ row.paper }}">Prepare <span class="spinner" aria-hidden="true"></span></a>
+      <span class="badge info">Generating</span>
+      <a class="button prepare-fetching small" href="/prepare/{{ sid }}/{{ loop.index0 }}">View progress<span class="visually-hidden"> of the guide for {{ row.paper }}</span></a>
       {% elif prep_status == "paused" %}
-      <a class="button prepare-paused small" href="/prepare/{{ sid }}/{{ loop.index0 }}" data-guide-state="paused" title="Paused" aria-label="Prepare guide for {{ row.paper }}">Prepare <span class="mono" aria-hidden="true">II</span></a>
+      <span class="badge warn">Paused</span>
+      <a class="button prepare-paused small" href="/prepare/{{ sid }}/{{ loop.index0 }}" data-guide-state="paused">Resume{{ for_paper }}</a>
       {% elif prep_status == "interrupted" %}
-      <a class="button prepare-paused small" href="/prepare/{{ sid }}/{{ loop.index0 }}" data-guide-state="interrupted" title="Interrupted — open to resume" aria-label="Prepare guide for {{ row.paper }}">Prepare <span class="mono" aria-hidden="true">II</span></a>
+      <span class="badge warn">Interrupted</span>
+      <a class="button prepare-paused small" href="/prepare/{{ sid }}/{{ loop.index0 }}" data-guide-state="interrupted">Resume{{ for_paper }}</a>
       {% elif prep_status == "failed" %}
-      <a class="button prepare-failed small" href="/prepare/{{ sid }}/{{ loop.index0 }}" data-guide-state="failed" title="Generation failed — open to see the error" aria-label="Prepare guide for {{ row.paper }}">Prepare <span class="mono" aria-hidden="true">!</span></a>
+      <span class="badge bad">Failed</span>
+      <a class="button prepare-failed small" href="/prepare/{{ sid }}/{{ loop.index0 }}" data-guide-state="failed">Retry{{ for_paper }}</a>
       {% elif prep_status == "partial" %}
-      <a class="button secondary small" href="/prepare/{{ sid }}/{{ loop.index0 }}" data-guide-state="partial" title="Partially generated — open to regenerate" aria-label="Prepare guide for {{ row.paper }}">Prepare</a>
+      <span class="badge warn">Incomplete</span>
+      <a class="button secondary small" href="/prepare/{{ sid }}/{{ loop.index0 }}" data-guide-state="partial">Finish{{ for_paper }}</a>
       {% else %}
-      <a class="button secondary small" href="/prepare/{{ sid }}/{{ loop.index0 }}" aria-label="Prepare guide for {{ row.paper }}">Prepare</a>
+      <a class="button secondary small" href="/prepare/{{ sid }}/{{ loop.index0 }}">Prepare{{ for_paper }}</a>
       {% endif %}
+      </div>
       {% endif %}
     </div>
     {% set st.prev = row.date %}
@@ -115,7 +128,10 @@
 <div class="actions-bar">
   <a class="button" href="/confirm/{{ sid }}">Resume — confirm &amp; select sessions</a>
 {% else %}
+<div class="list-head">
 <h2 class="card-title section-label">Selected sessions</h2>
+{% if next_date and rows|length > 3 %}<a class="next-jump" href="#next-talk">Jump to the next talk ({{ next_date }})</a>{% endif %}
+</div>
 {{ talks(rows, True, prepare_statuses, row_states) }}
 <div class="actions-bar">
   <a class="button success" href="/download/{{ sid }}">Download .ics</a>

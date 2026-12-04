@@ -2,317 +2,494 @@
 {% block title %}{{ row.paper }} · Seminar Assistant{% endblock %}
 {% block head %}
 <style>
-  .prep-layout { display: grid; grid-template-columns: minmax(0, 1fr) 280px; gap: var(--s6); align-items: start; }
-  .prep-main { min-width: 0; max-width: 72ch; }
-  .prep-side { position: sticky; top: 5rem; display: flex; flex-direction: column; gap: var(--s5); min-width: 0; }
-  .prep-side .panel { border-top: 2px solid var(--rule); padding-top: var(--s3); }
-  .prep-side .toc { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: var(--s1); font-size: .9rem; }
-  .prep-side .toc a { color: var(--ink-2); text-decoration: none; }
-  .prep-side .toc a:hover { color: var(--link); }
-  .prep-head { margin-bottom: var(--s5); display: flex; flex-direction: column; gap: var(--s2); }
-  .prep-head .paper-title { font-size: var(--text-2xl); }
-  .lead { font-family: var(--font-display); font-weight: 700; font-size: 1.19rem; line-height: 1.5; margin: 0 0 var(--s5); color: var(--ink); }
-  .prep-block { margin-top: var(--s5); }
-  .briefing { background: var(--surface); border: 2px solid var(--rule); border-radius: var(--r); padding: var(--s5); }
-  .briefing > :last-child { margin-bottom: 0; }
-  .prep-section { margin-top: var(--s4); border-top: 2px solid var(--rule); padding-top: var(--s4); scroll-margin-top: 5rem; }
-  .prep-section summary { display: flex; align-items: center; gap: var(--s3); cursor: pointer; list-style: none; margin-bottom: var(--s3); }
-  .prep-section summary::-webkit-details-marker { display: none; }
-  .prep-section summary::before { content: ""; width: .5rem; height: .5rem; border-right: 2px solid var(--ink-2); border-bottom: 2px solid var(--ink-2); transform: rotate(-45deg); transition: transform .15s; flex-shrink: 0; }
-  .prep-section[open] > summary::before { transform: rotate(45deg); }
-  .prep-section:not([open]) > summary { margin-bottom: 0; }
-  .prep-section h3 { margin: 0; }
-  .prep-section-content a { overflow-wrap: anywhere; }
-  .prep-section-content h4 { font-family: var(--font-body); font-size: 1rem; font-weight: 800; margin: var(--s4) 0 var(--s1); }
-  .prep-section-content p { margin: 0 0 var(--s3); }
-  .prep-side .toc a { display: block; padding-left: var(--s3); border-left: 2px solid var(--rule); }
-  .prep-side .toc a[aria-current="true"] { color: var(--ink); border-left-color: var(--green); font-weight: 800; }
-  .prep-section-content { line-height: 1.7; }
-  .prep-section-content > :first-child { margin-top: 0; }
-  .prep-section-content > :last-child { margin-bottom: 0; }
-  .prep-section-content ul, .prep-section-content ol { margin: var(--s2) 0; padding-left: 1.25rem; }
-  .prep-section-content li { margin: var(--s1) 0; }
-  .prep-section-content pre { background: var(--surface-2); border: 2px solid var(--rule); border-radius: var(--r); padding: var(--s3); overflow-x: auto; }
-  .prep-section-content code { font-family: var(--font-mono, monospace); }
-  .prep-section-content blockquote { border-left: 3px solid var(--rule); margin: var(--s3) 0; padding-left: var(--s3); color: var(--ink-2); }
-  .status-line { margin-top: 0; color: var(--ink); font-weight: 700; }
-  .status-panel { border: 2px solid var(--rule); border-radius: var(--r); background: var(--surface); padding: var(--s4); margin-bottom: var(--s5); }
-  .status-panel .progress-container { margin-top: 0; }
-  .regen-form { display: flex; gap: var(--s3); align-items: center; flex-wrap: wrap; margin-top: var(--s6); padding-top: var(--s4); border-top: 2px solid var(--rule); }
-  .regen-form input { flex: 1; min-width: 220px; width: auto; }
-  .section-checklist { margin-top: var(--s4); }
-  .section-checklist .toc { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: var(--s2); font-size: .9rem; }
-  .section-checklist li { display: flex; align-items: center; gap: var(--s2); color: var(--ink-2); }
-  .section-checklist li::before { content: ""; width: .85rem; height: .85rem; flex-shrink: 0; border-radius: 50%; border: 2px solid var(--border); }
-  .section-checklist li.is-done { color: var(--ink); }
-  .section-checklist li.is-done::before { background: var(--green); border-color: var(--green); }
-  .prep-footer { display: flex; align-items: center; justify-content: space-between; gap: var(--s4); flex-wrap: wrap; margin-top: var(--s6); padding-top: var(--s4); border-top: 2px solid var(--rule); }
-  .prep-footer .back-link { margin-top: 0; }
-  .gen-form { max-width: 56ch; margin-top: var(--s5); }
-  @media (max-width: 860px) {
-    .prep-layout { grid-template-columns: minmax(0, 1fr); }
-    .prep-side { position: static; order: 2; }
-    .prep-side .toc-panel { display: none; }
+  /* Guide layout: contents rail on wide screens, a sticky jump bar on narrow ones. */
+  .prep-head { max-width: var(--measure); margin-bottom: var(--s5); display: flex; flex-direction: column; gap: var(--s2); }
+  .prep-head .back-link { min-height: 2rem; align-self: flex-start; }
+  .prep-head .paper-title { font-size: var(--step-4); line-height: 1.15; }
+  .guide-byline { display: flex; flex-wrap: wrap; align-items: center; gap: var(--s1) var(--s3); color: var(--ink-muted); font-size: var(--step--1); margin: 0; }
+  .guide-byline .who { color: var(--ink); font-weight: 500; }
+  .guide-source { font-size: var(--step--1); color: var(--ink-muted); margin: 0; overflow-wrap: anywhere; }
+
+  .guide-grid { display: grid; grid-template-columns: minmax(0, 1fr); gap: var(--s5); }
+  .guide-main { min-width: 0; }
+  .guide-nav { position: sticky; top: 0; z-index: 10; background: var(--paper); border-bottom: var(--border) solid var(--rule); margin: 0 calc(-1 * max(20px, env(safe-area-inset-left, 0px))); padding: 0 max(20px, env(safe-area-inset-left, 0px)); }
+  .guide-nav ul { list-style: none; margin: 0; padding: 0; display: flex; gap: var(--s1); overflow-x: auto; scrollbar-width: none; }
+  .guide-nav ul::-webkit-scrollbar { display: none; }
+  .guide-nav li.sub, .guide-nav .nav-label { display: none; }
+  .guide-nav a, .guide-nav .nav-pending { display: inline-flex; align-items: center; gap: var(--s2); white-space: nowrap; min-height: 2.75rem; padding: 0 var(--s3); color: var(--ink-muted); text-decoration: none; font-size: var(--step--1); font-weight: 500; }
+  .guide-nav a:hover { color: var(--ink); }
+  .guide-nav a[aria-current="true"] { color: var(--ink); box-shadow: inset 0 -3px 0 var(--accent); }
+  .guide-nav a.nav-questions { color: var(--accent); font-weight: 600; }
+  .guide-nav .count { font-family: var(--font-mono); font-size: .8125rem; background: var(--accent-soft); color: var(--accent-hover); border-radius: 999px; padding: 0 .45rem; }
+  @media (min-width: 1100px) {
+    .guide-grid { grid-template-columns: 14.5rem minmax(0, 1fr); gap: var(--s6); align-items: start; }
+    .guide-nav { position: sticky; top: calc(var(--header-h) + var(--s5)); margin: 0; padding: 0; border: 0; max-height: calc(100vh - var(--header-h) - var(--s6)); overflow-y: auto; }
+    .guide-nav ul { flex-direction: column; overflow: visible; gap: 0; }
+    .guide-nav li.sub, .guide-nav .nav-label { display: block; }
+    .guide-nav li.sections-link { display: none; }
+    .guide-nav .nav-label { font-size: var(--step--1); color: var(--ink-muted); margin: var(--s4) 0 var(--s1) var(--s3); }
+    .guide-nav a, .guide-nav .nav-pending { display: flex; white-space: normal; min-height: 2.25rem; padding: .35rem var(--s3); border-left: var(--border) solid var(--rule); line-height: 1.35; }
+    .guide-nav a[aria-current="true"] { box-shadow: none; border-left-color: var(--accent); }
+    .guide-nav li.sub a, .guide-nav li.sub .nav-pending { font-size: .8125rem; }
+    .guide-nav .nav-pending { color: var(--ink-muted); font-style: italic; }
   }
-  .chat-dock { position: fixed; left: max(16px, env(safe-area-inset-left, 0px)); bottom: max(16px, env(safe-area-inset-bottom, 0px)); z-index: 30; }
-  /* The dock floats over the page, so reserve room under the footer to keep it clear. */
-  body { padding-bottom: calc(44px + 20px + env(safe-area-inset-bottom, 0px)); }
-  #chat-toggle { display: inline-flex; align-items: center; gap: var(--s2); min-height: 44px; padding: .55rem 1.15rem; border-radius: 999px; background: var(--green); color: #fff; border: 2px solid var(--green); border-bottom: 4px solid var(--green-edge); font: 800 .93rem/1.3 var(--font-body); text-transform: uppercase; letter-spacing: .053em; cursor: pointer; }
-  #chat-toggle:hover { background: #61d805; color: #fff; }
-  #chat-toggle:active { transform: translateY(2px); border-bottom-width: 2px; }
+  @media (max-width: 600px) {
+    header.site { position: static; }
+    html { scroll-padding-top: calc(2.75rem + var(--s4)); }
+    .q-card { grid-template-columns: 1.5rem minmax(0, 1fr); }
+    .q-text { font-size: 1.0625rem; }
+    .briefing { font-size: var(--text-prose); }
+    .callout { padding: var(--s3) var(--s4); }
+    .checklist .mark { width: 4rem; }
+    /* Icon-only chat button on phones: it covers less of the text. */
+    #chat-toggle { width: 3rem; height: 3rem; padding: 0; }
+    #chat-toggle .chat-toggle-label { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; }
+  }
+
+  /* Blocks */
+  .guide-block { margin: 0 0 var(--s6); scroll-margin-top: calc(var(--header-h) + var(--s4)); }
+  .block-head { display: flex; align-items: baseline; justify-content: space-between; gap: var(--s3); flex-wrap: wrap; max-width: var(--measure); margin-bottom: var(--s3); }
+  .block-head h2 { font-size: var(--step-2); }
+  .block-head .block-note { font-size: var(--step--1); color: var(--ink-muted); margin: 0; }
+
+  /* Questions: stems first, evidence on demand */
+  .q-list { list-style: none; margin: 0; padding: 0; max-width: var(--measure); counter-reset: q; }
+  .q-card { display: grid; grid-template-columns: 2rem minmax(0, 1fr); gap: 0 var(--s2); padding: var(--s4) 0; border-top: var(--border) solid var(--rule); }
+  .q-card:last-child { border-bottom: var(--border) solid var(--rule); }
+  .q-num { font-weight: 600; color: var(--ink-muted); font-variant-numeric: tabular-nums; padding-top: .15rem; }
+  .q-text { font-family: var(--font-prose); font-size: 1.1875rem; font-weight: 600; line-height: 1.45; margin: 0 0 var(--s2); color: var(--ink); }
+  .q-meta { display: flex; flex-wrap: wrap; gap: var(--s2); align-items: center; margin: 0 0 var(--s1); font-size: var(--step--1); color: var(--ink-muted); }
+  .q-meta .badge::before { display: none; }
+  .q-evidence > summary { display: inline-flex; align-items: center; gap: var(--s2); min-height: 2.25rem; cursor: pointer; color: var(--accent); font-size: var(--step--1); font-weight: 600; list-style: none; border-radius: 2px; }
+  .q-evidence > summary::-webkit-details-marker { display: none; }
+  .q-evidence > summary::before { content: ""; width: .45rem; height: .45rem; border-right: 2px solid currentColor; border-bottom: 2px solid currentColor; transform: rotate(-45deg); transition: transform .12s; }
+  .q-evidence[open] > summary::before { transform: rotate(45deg); }
+  .q-evidence > summary:hover { color: var(--accent-hover); text-decoration: underline; }
+  .q-evidence-body { padding: var(--s2) 0 var(--s1); font-family: var(--font-prose); font-size: 1.0625rem; line-height: 1.55; }
+  .q-evidence-body blockquote { margin: 0 0 var(--s3); padding: .1em 0 .1em 1em; border-left: 3px solid var(--line); }
+  .q-evidence-body blockquote p { margin: 0; }
+  .q-evidence-body cite { display: block; font-family: var(--font-ui); font-style: normal; font-size: var(--step--1); color: var(--ink-muted); margin-top: var(--s1); }
+  .q-evidence-body dl { margin: 0; }
+  .q-evidence-body dt { font-family: var(--font-ui); font-size: var(--step--1); font-weight: 600; color: var(--ink-muted); margin-top: var(--s3); }
+  .q-evidence-body dd { margin: var(--s1) 0 0; }
+  .q-warning { display: flex; gap: var(--s2); align-items: baseline; font-size: var(--step--1); color: var(--warn); background: var(--warn-soft); border-radius: var(--radius); padding: var(--s2) var(--s3); margin: var(--s2) 0; font-family: var(--font-ui); }
+  .q-tools { display: flex; align-items: center; gap: var(--s3); flex-wrap: wrap; }
+  #copy-status { font-size: var(--step--1); color: var(--ok); margin: 0; min-height: 1.2em; }
+
+  .takeaway { max-width: var(--measure); border: var(--border) solid var(--ink); border-radius: var(--radius); padding: var(--s4) var(--s5); }
+  .briefing { font-size: 1.1875rem; }
+  .placeholder { max-width: var(--measure); border: var(--border) dashed var(--line); border-radius: var(--radius); padding: var(--s4) var(--s5); color: var(--ink-muted); }
+  .placeholder p { margin: 0 0 var(--s2); }
+
+  /* Guide sections */
+  .prep-section { max-width: var(--measure); border-top: var(--border) solid var(--rule); padding: var(--s4) 0 var(--s2); scroll-margin-top: calc(var(--header-h) + var(--s4)); }
+  .prep-section > summary { display: flex; align-items: baseline; gap: var(--s3); cursor: pointer; list-style: none; margin-bottom: var(--s3); border-radius: 2px; }
+  .prep-section > summary::-webkit-details-marker { display: none; }
+  .prep-section > summary::before { content: ""; width: .5rem; height: .5rem; border-right: 2px solid var(--ink-muted); border-bottom: 2px solid var(--ink-muted); transform: rotate(-45deg) translateY(-.1rem); transition: transform .12s; flex-shrink: 0; }
+  .prep-section[open] > summary::before { transform: rotate(45deg) translateY(-.2rem); }
+  .prep-section:not([open]) > summary { margin-bottom: var(--s2); }
+  .prep-section h3 { font-size: var(--step-1); }
+  .prep-section.is-pending h3 { color: var(--ink-muted); }
+  .prep-section.is-pending .muted { font-size: var(--step--1); display: flex; gap: var(--s2); align-items: center; margin: var(--s2) 0; }
+
+  /* State callouts */
+  .state-callout .progress-container { margin-top: var(--s3); }
+  .checklist { list-style: none; margin: var(--s3) 0 0; padding: 0; display: flex; flex-direction: column; gap: var(--s1); font-size: var(--step--1); }
+  .checklist li { display: flex; align-items: baseline; gap: var(--s2); }
+  .checklist .mark { flex-shrink: 0; width: 4.5rem; font-weight: 600; font-size: .8125rem; }
+  .checklist li.is-done .mark { color: var(--ok); }
+  .checklist li.is-todo .mark { color: var(--ink-muted); }
+  .checklist li.is-final { margin-top: var(--s1); font-weight: 600; }
+  .callout form label { margin-top: var(--s3); }
+  .callout .inline-fields { display: flex; gap: var(--s2); flex-wrap: wrap; align-items: stretch; }
+  .callout .inline-fields input { flex: 1 1 18rem; width: auto; min-width: 0; }
+
+  /* About this guide */
+  .about { max-width: var(--measure); border-top: var(--border) solid var(--rule); padding-top: var(--s5); }
+  .about h2 { font-size: var(--step-1); margin-bottom: var(--s3); }
+  .about .detail-grid { margin-bottom: var(--s4); }
+  .regen-form { margin-top: var(--s5); }
+  .regen-form .inline-fields { display: flex; gap: var(--s2); flex-wrap: wrap; }
+  .regen-form input { flex: 1 1 18rem; width: auto; min-width: 0; }
+  .prep-footer { display: flex; align-items: center; justify-content: space-between; gap: var(--s4); flex-wrap: wrap; margin-top: var(--s5); padding-top: var(--s4); border-top: var(--border) solid var(--rule); }
+  .gen-form { max-width: var(--measure); margin-top: var(--s4); }
+  .gen-form .inline-fields { display: flex; gap: var(--s2); flex-wrap: wrap; }
+  .gen-form input { flex: 1 1 18rem; width: auto; min-width: 0; }
+  .empty-state ul { margin: var(--s2) 0 0; padding-left: 1.25rem; }
+
+  /* Chat dock: bottom-right, clear of the reading column at desktop widths */
+  html { scroll-padding-bottom: 5rem; }
+  body { padding-bottom: calc(2.75rem + var(--s5) + env(safe-area-inset-bottom, 0px)); }
+  .chat-dock { position: fixed; right: max(16px, env(safe-area-inset-right, 0px)); bottom: max(16px, env(safe-area-inset-bottom, 0px)); z-index: 30; }
+  #chat-toggle { border-radius: 999px; padding: .55rem 1.1rem; }
+  #chat-toggle svg { width: 1.1rem; height: 1.1rem; }
   #chat-toggle[aria-expanded="true"] { display: none; }
-  #chat-panel { position: fixed; left: max(16px, env(safe-area-inset-left, 0px)); bottom: max(16px, env(safe-area-inset-bottom, 0px)); z-index: 31; width: min(420px, calc(100vw - 32px)); height: min(70vh, 640px); height: min(70dvh, 640px); overflow-y: auto; display: flex; flex-direction: column; gap: var(--s3); background: var(--surface); border: 2px solid var(--border); border-radius: var(--r); padding: var(--s4); }
+  #chat-panel { position: fixed; right: max(16px, env(safe-area-inset-right, 0px)); bottom: max(16px, env(safe-area-inset-bottom, 0px)); z-index: 31; width: min(420px, calc(100vw - 32px)); height: min(70vh, 640px); height: min(70dvh, 640px); overflow-y: auto; display: flex; flex-direction: column; gap: var(--s3); background: var(--paper); border: var(--border) solid var(--ink); border-radius: var(--radius); padding: var(--s4); }
   #chat-panel[hidden] { display: none; }
-  /* Short viewports: 70dvh clips the composer/hint, so use nearly the full height. */
   @media (max-height: 720px) { #chat-panel { height: min(calc(100dvh - 32px), 640px); } }
-  @media (max-width: 380px) { #chat-panel { width: calc(100vw - 24px); left: max(12px, env(safe-area-inset-left, 0px)); padding: var(--s3); } }
+  @media (max-width: 380px) { #chat-panel { width: calc(100vw - 24px); right: max(12px, env(safe-area-inset-right, 0px)); padding: var(--s3); } }
   .chat-head { display: flex; align-items: flex-start; justify-content: space-between; gap: var(--s3); }
   .chat-head .card-title { margin: 0; }
-  .chat-ai { font-size: .66rem; letter-spacing: .06em; padding: .05rem .35rem; border-radius: var(--r-sm); background: var(--accent-soft); color: var(--link); }
-  #chat-close { flex-shrink: 0; display: inline-flex; align-items: center; justify-content: center; width: 2.75rem; height: 2.75rem; padding: 0; background: transparent; color: var(--ink-2); border: 2px solid var(--rule); border-radius: var(--r-sm); line-height: 1; font-size: 1.1rem; }
-  #chat-close:hover { background: var(--surface-2); color: var(--ink); }
-  .chat-context { display: flex; flex-direction: column; gap: var(--s1); font-size: .85rem; border-top: 2px solid var(--rule); border-bottom: 2px solid var(--rule); padding: var(--s3) 0; }
-  .chat-context label { display: inline-flex; align-items: center; gap: var(--s2); margin: 0; font-weight: 500; font-size: .85rem; }
+  .chat-ai { font-size: .75rem; font-weight: 600; padding: 0 .4rem; border-radius: 999px; background: var(--accent-soft); color: var(--accent-hover); }
+  #chat-close { flex-shrink: 0; width: 2.75rem; height: 2.75rem; padding: 0; background: var(--paper); color: var(--ink); border-color: var(--line); }
+  #chat-close:hover { background: var(--surface); }
+  .chat-context { display: flex; flex-direction: column; gap: var(--s1); font-size: var(--step--1); border-top: var(--border) solid var(--rule); border-bottom: var(--border) solid var(--rule); padding: var(--s3) 0; }
+  .chat-context label { display: inline-flex; align-items: center; gap: var(--s2); margin: 0; font-weight: 500; min-height: 2rem; }
   #chat-links { list-style: none; margin: var(--s2) 0 0; padding: 0; display: flex; flex-direction: column; gap: var(--s1); }
-  #chat-links li { display: flex; align-items: center; gap: var(--s2); font-size: .82rem; color: var(--ink-2); }
+  #chat-links li { display: flex; align-items: center; gap: var(--s2); color: var(--ink-muted); }
   #chat-links li span.link-url { flex: 1; min-width: 0; overflow-wrap: anywhere; }
-  .chat-link-remove { display: inline-flex; align-items: center; justify-content: center; min-width: 2rem; min-height: 2rem; background: transparent; border: none; color: var(--ink-2); font-size: 1rem; line-height: 1; padding: 0; cursor: pointer; border-radius: var(--r-sm); }
-  .chat-link-remove:hover { color: var(--bad); }
+  .chat-link-remove { min-width: 2.25rem; min-height: 2.25rem; background: var(--paper); border-color: var(--line); color: var(--ink); padding: 0; font-size: 1rem; }
+  .chat-link-remove:hover { color: var(--bad); background: var(--bad-soft); border-color: var(--bad); }
   #chat-link-form { display: flex; gap: var(--s2); margin-top: var(--s2); }
   #chat-link-form input { flex: 1; min-width: 0; }
   #chat-messages { overflow-y: auto; flex: 1 1 auto; min-height: 4rem; display: flex; flex-direction: column; gap: var(--s2); }
-  .chat-msg { font-size: .9rem; line-height: 1.55; padding: var(--s2) var(--s3); border-radius: var(--r-sm); max-width: 90%; }
+  .chat-msg { font-size: .9375rem; line-height: 1.55; padding: var(--s2) var(--s3); border-radius: var(--radius); max-width: 90%; }
   .chat-msg p { margin: 0 0 var(--s2); }
   .chat-msg > :last-child { margin-bottom: 0; }
-  .chat-msg.user { align-self: flex-end; background: var(--surface-2); }
-  .chat-msg.assistant { align-self: flex-start; background: transparent; border: 2px solid var(--rule); }
+  .chat-msg.user { align-self: flex-end; background: var(--surface); }
+  .chat-msg.assistant { align-self: flex-start; border: var(--border) solid var(--rule); font-family: var(--font-prose); font-size: 1rem; }
   .chat-msg.assistant ul, .chat-msg.assistant ol { margin: var(--s1) 0; padding-left: 1.15rem; }
-  .chat-msg.assistant code { font-family: var(--font-mono, monospace); }
-  .chat-empty { margin: auto 0; font-size: .88rem; line-height: 1.5; }
+  .chat-empty { margin: auto 0; font-size: var(--step--1); line-height: 1.5; }
   .chat-composer { display: flex; flex-direction: column; gap: var(--s2); }
   .chat-composer textarea { width: 100%; resize: vertical; }
   .chat-actions { display: flex; align-items: center; gap: var(--s2); flex-wrap: wrap; }
-  .chat-actions button { margin: 0; }
-  #chat-status { margin: 0; min-height: 1.1em; font-size: .82rem; }
-  /* Destructive but low-priority: red text plus a red-tinted edge, not a solid red fill. */
-  #chat-clear { border-color: color-mix(in srgb, var(--bad) 35%, var(--rule)); }
-  #chat-clear:hover { background: var(--bad-soft); color: var(--bad); border-color: var(--bad); }
-  @media (max-width: 600px) {
-    .chat-actions button, #chat-link-form button, #chat-close { min-height: 2.75rem; }
-    .chat-link-remove { min-width: 2.75rem; min-height: 2.75rem; }
-  }
+  #chat-status { margin: 0; min-height: 1.1em; font-size: var(--step--1); }
 </style>
 {% endblock %}
 {% block content %}
-<div class="prep-head" data-guide-state="{{ guide_status }}" data-generation-status="{{ state.status if state else 'missing' }}">
-  <p class="eyebrow">Prepare for a presentation</p>
-  <h1 class="paper-title">{{ row.paper }}</h1>
-  <p class="muted"><span class="mono">{{ row.date }}</span> · {{ row.student }}</p>
+{% set status_chips = {
+  "generated": ("success", "Guide ready"), "fetching": ("info", "Generating"),
+  "paused": ("warn", "Paused"), "interrupted": ("warn", "Interrupted"),
+  "failed": ("bad", "Failed"), "partial": ("warn", "Incomplete"), "pending": ("plain", "No guide yet") } %}
+{% set chip = status_chips.get(guide_status, ("plain", guide_status)) %}
+{% set has_content = preparation is not none and preparation %}
+{% set is_running = is_active and not is_paused %}
+{% set fix_in_callout = (generation_error or guide_status == "partial") and not is_active %}
+{% set source = (preparation.source if preparation else none) or {} %}
+{% set ns = namespace(done=0) %}
+{% for title in section_titles %}{% if title in done_titles %}{% set ns.done = ns.done + 1 %}{% endif %}{% endfor %}
+{% set q_count = questions.count if questions else none %}
+
+{% macro url_field(field_id, form_kind, autofocus=False) %}
+  <label for="{{ field_id }}">arXiv or PDF URL / ID <span class="muted">(optional)</span></label>
+  <div class="inline-fields">
+    <input type="text" id="{{ field_id }}" name="arxiv_query" value="{{ row.paper_url or '' }}"
+           aria-describedby="{{ field_id }}-hint"
+           placeholder="Paste an arXiv/PDF URL or ID, or leave blank to search by title"{% if autofocus %} autofocus{% endif %}>
+    {% if form_kind == "generate" %}
+    <button type="submit" id="prep-submit">Generate preparation</button>
+    {% else %}
+    <button type="submit" id="prep-regenerate-btn">Regenerate preparation</button>
+    {% endif %}
+  </div>
+  <p class="field-hint" id="{{ field_id }}-hint">Leave blank to search arXiv by the paper title. A direct link is more reliable for papers that are not on arXiv.</p>
+{% endmacro %}
+
+{% macro generate_form(autofocus=False) %}
+<form id="prep-form" class="gen-form" action="/prepare/{{ sid }}/{{ row_index }}/generate" method="post">
+  {{ url_field("arxiv-query", "generate", autofocus) }}
+</form>
+{% endmacro %}
+
+{% macro regenerate_form(autofocus=False) %}
+<form id="prep-regenerate-form" class="regen-form" action="/prepare/{{ sid }}/{{ row_index }}/regenerate" method="post">
+  {{ url_field("regenerate-arxiv-query", "regenerate", autofocus) }}
+</form>
+{% endmacro %}
+
+{% macro checklist() %}
+{% if section_titles %}
+<h2 class="card-title" style="margin-top: var(--s4)">Sections</h2>
+<ul class="checklist">
+  {% for title in section_titles %}
+  {% set done = title in done_titles %}
+  <li class="{{ 'is-done' if done else 'is-todo' }}"><span class="mark">{{ "Ready" if done else "Waiting" }}</span><span>{{ title }}</span></li>
+  {% endfor %}
+  <li class="{{ 'is-done' if questions else 'is-todo' }} is-final"><span class="mark">{{ "Ready" if questions else "Last step" }}</span><span>Questions to ask the speaker and key take-away</span></li>
+</ul>
+{% endif %}
+{% endmacro %}
+
+{% macro progress() %}
+{% if state and state.total_requests %}
+<div class="progress-container visible" id="prep-progress">
+  <div class="progress-bar-track" role="progressbar" aria-label="AI requests complete"
+       aria-valuemin="0" aria-valuemax="{{ state.total_requests }}" aria-valuenow="{{ state.completed_requests or 0 }}">
+    <div class="progress-bar-fill" style="width: {{ progress_percent }}%"></div>
+  </div>
+  <p class="progress-label">{{ state.completed_requests }} of {{ state.total_requests }} AI requests complete</p>
 </div>
+{% endif %}
+{% endmacro %}
 
 <div class="prep-layout">
-<div class="prep-main">
-  {% if error %}
-  <div class="alert-error" role="alert">{{ error }}</div>
+<header class="prep-head" data-guide-state="{{ guide_status }}" data-generation-status="{{ state.status if state else 'missing' }}">
+  <a class="back-link" href="/session/{{ sid }}">&larr; Back to session</a>
+  <h1 class="paper-title">{{ row.paper }}</h1>
+  <p class="guide-byline">
+    <span class="mono">{{ row.date }}</span>
+    <span class="who">{{ row.student }}</span>
+    <span class="badge {{ chip[0] }}">{{ chip[1] }}</span>
+  </p>
+  {% if source %}
+  <p class="guide-source">
+    {% if source.arxiv_id %}<a href="{{ source.url }}" rel="noopener noreferrer" target="_blank">arXiv {{ source.arxiv_id }}<span class="visually-hidden"> (opens in a new tab)</span></a>
+    {% elif source.pdf_url or source.url %}<a href="{{ source.pdf_url or source.url }}" rel="noopener noreferrer" target="_blank">Paper source<span class="visually-hidden"> (opens in a new tab)</span></a>{% endif %}
+    {% if source.published %} · {{ source.published[:4] }}{% endif %}
+    {% if source.authors %} · {{ source.authors[:3] | join(", ") }}{% if source.authors|length > 3 %} et al.{% endif %}{% endif %}
+  </p>
   {% endif %}
+</header>
 
-  {% if is_active or is_interrupted %}
-  <div class="status-panel">
-    <div class="progress-container visible" id="prep-progress" role="status">
-      <p class="progress-label status-line" aria-live="polite">
-        {% if not is_paused %}<span class="spinner" aria-hidden="true"></span>{% endif %}
-        {% if is_interrupted %}Interrupted{% elif is_paused %}Paused{% else %}{{ phase_label }}…{% endif %}
-      </p>
+{% if error %}
+<div class="alert-error" role="alert">{{ error }}</div>
+{% endif %}
 
-      {% if state and state.total_requests %}
-      <div class="progress-bar-track" style="margin-top:var(--s3)">
-        <div class="progress-bar-fill" style="width: {{ progress_percent }}%"></div>
-      </div>
-      <p class="progress-label">
-        {{ state.completed_requests }} of {{ state.total_requests }} AI requests complete
-      </p>
-      {% endif %}
-    </div>
-    {% if is_interrupted %}
-    <p class="progress-label" role="status" style="margin-top: var(--s3)">Generation was interrupted when the server restarted. Resume to continue.</p>
-    {% endif %}
-    {% if section_titles %}
-    <div class="section-checklist">
-      <h2 class="card-title">Sections</h2>
-      <ul class="toc">
-        {% for title in section_titles %}
-        <li class="{{ 'is-done' if title in done_titles else '' }}">{{ title }}</li>
-        {% endfor %}
-      </ul>
-    </div>
-    {% endif %}
-    {% if state and state.tokens %}
-    <p class="progress-label" style="margin-top: var(--s3)">Tokens consumed: {{ state.tokens.total_tokens | default(0) }}</p>
-    {% endif %}
-    {% if state and state.duration_seconds is defined and state.duration_seconds is not none %}
-    <p class="progress-label" style="margin-top: var(--s2)">Duration: {{ "%.1f"|format(state.duration_seconds | default(0)) }}s</p>
-    {% endif %}
-    <div class="row-actions" style="margin-top:var(--s3)">
-      {% if actions.pause %}
-      <form action="/prepare/{{ sid }}/{{ row_index }}/pause" method="post" class="inline-form">
-        <button type="submit" class="secondary small" id="prep-pause-btn">Pause AI requests</button>
-      </form>
-      {% elif actions.resume %}
-      <form action="/prepare/{{ sid }}/{{ row_index }}/resume" method="post" class="inline-form">
-        <button type="submit" class="small" id="prep-resume-btn">Resume AI requests</button>
-      </form>
-      {% endif %}
-    </div>
+{# ---------- One callout per generation state ---------- #}
+{% if is_running %}
+<section class="callout info state-callout" aria-labelledby="state-title">
+  <h2 class="callout-title" id="state-title"><span class="spinner" aria-hidden="true"></span>{{ phase_label }}…</h2>
+  <p role="status">Sections appear below as they finish. The questions to ask the speaker are written in the last step.</p>
+  {{ progress() }}
+  {{ checklist() }}
+  {% if actions.pause %}
+  <div class="row-actions">
+    <form action="/prepare/{{ sid }}/{{ row_index }}/pause" method="post" class="inline-form">
+      <button type="submit" class="secondary small" id="prep-pause-btn">Pause AI requests</button>
+    </form>
   </div>
   {% endif %}
-
-  {% if generation_error %}
-  <div class="alert-error" role="alert">{{ generation_error }}</div>
+</section>
+{% elif is_interrupted %}
+<section class="callout warn state-callout" aria-labelledby="state-title">
+  <h2 class="callout-title" id="state-title">Interrupted</h2>
+  <p role="status">Generation was interrupted when the server restarted. Resume to continue.</p>
+  <p class="muted">Finished sections are kept; only the missing ones are requested again.</p>
+  {{ progress() }}
+  {% if actions.resume %}
+  <div class="row-actions">
+    <form action="/prepare/{{ sid }}/{{ row_index }}/resume" method="post" class="inline-form">
+      <button type="submit" id="prep-resume-btn">Resume AI requests</button>
+    </form>
+  </div>
   {% endif %}
-
-  {% if guide_status == "partial" %}
-  <div class="alert-error" role="status">This guide is incomplete: {{ guide_sections|length }} of {{ total_sections }} sections were saved. Regenerate to finish it.</div>
+  {{ checklist() }}
+</section>
+{% elif is_paused %}
+<section class="callout warn state-callout" aria-labelledby="state-title">
+  <h2 class="callout-title" id="state-title">Paused</h2>
+  <p role="status">No new AI requests start until you resume. Requests that were already running finish and are saved.</p>
+  {{ progress() }}
+  {% if actions.resume %}
+  <div class="row-actions">
+    <form action="/prepare/{{ sid }}/{{ row_index }}/resume" method="post" class="inline-form">
+      <button type="submit" id="prep-resume-btn">Resume AI requests</button>
+    </form>
+  </div>
   {% endif %}
+  {{ checklist() }}
+</section>
+{% elif generation_error %}
+<section class="callout bad state-callout" aria-labelledby="state-title">
+  <h2 class="callout-title" id="state-title">This guide could not be generated</h2>
+  <p role="alert">{{ generation_error }}</p>
+  {% if actions.generate %}{{ generate_form(autofocus=not row.paper_url) }}
+  {% elif actions.regenerate %}{{ regenerate_form() }}{% endif %}
+</section>
+{% elif guide_status == "partial" %}
+<section class="callout warn state-callout" aria-labelledby="state-title">
+  <h2 class="callout-title" id="state-title">Incomplete guide</h2>
+  <p role="status">This guide is incomplete: {{ guide_sections|length }} of {{ total_sections }} sections were saved. Regenerate to finish it.</p>
+  {% if actions.regenerate %}{{ regenerate_form() }}{% endif %}
+</section>
+{% endif %}
 
-  {% if preparation %}
-    {% if preparation.short_briefing %}
-    <section aria-labelledby="prep-briefing-title">
-      <h2 class="card-title" id="prep-briefing-title">Executive briefing</h2>
-      <div class="lead briefing">{{ preparation.short_briefing | markdown }}</div>
+{% if has_content or section_titles %}
+<div class="guide-grid">
+  <nav class="guide-nav" aria-label="Guide contents">
+    <ul>
+      <li><a class="nav-questions" href="#questions">Questions{% if q_count %} <span class="count">{{ q_count }}</span>{% endif %}</a></li>
+      <li><a href="#takeaway">Take-away</a></li>
+      {% if has_content and preparation.short_briefing %}<li><a href="#briefing">Briefing</a></li>{% endif %}
+      {% if has_content and preparation.prerequisites %}<li><a href="#background">Background</a></li>{% endif %}
+      <li class="sections-link"><a href="#guide">Sections</a></li>
+      <li class="nav-label" aria-hidden="true">Sections</li>
+      {% for index, section in reading %}
+      <li class="sub"><a href="#section-{{ index }}">{{ section.title }}</a></li>
+      {% endfor %}
+      {% for title in section_titles %}{% if title not in done_titles %}
+      <li class="sub"><span class="nav-pending">{{ title }}<span class="visually-hidden"> (being written)</span></span></li>
+      {% endif %}{% endfor %}
+      {% if has_content %}<li><a href="#about">About this guide</a></li>{% endif %}
+    </ul>
+  </nav>
+
+  <div class="guide-main">
+    {# ---------- 1. Questions ---------- #}
+    <section class="guide-block" id="questions" aria-labelledby="questions-title" tabindex="-1">
+      <div class="block-head">
+        <h2 id="questions-title">Questions to ask the speaker</h2>
+        {% if questions and questions.cards %}
+        <div class="q-tools">
+          <button type="button" class="secondary small" id="copy-questions">Copy questions</button>
+          <p id="copy-status" role="status"></p>
+        </div>
+        {% endif %}
+      </div>
+      {% if questions and questions.cards %}
+        {% if questions.flagged %}
+        <p class="q-warning" role="note">None of these quotes could be matched word for word in the paper text. Check them before relying on the questions.</p>
+        {% endif %}
+        <ol class="q-list">
+          {% for q in questions.cards %}
+          <li class="q-card" id="q-{{ q.number }}">
+            <span class="q-num" aria-hidden="true">{{ q.number }}</span>
+            <div>
+              <p class="q-text">{{ q.question }}</p>
+              <p class="q-meta">
+                <span class="badge plain">{{ q.tag_label }}</span>
+                {% if q.claim_ids %}<span>targets {{ q.claim_ids | join(", ") }}</span>{% endif %}
+                {% if q.unverified and not questions.flagged %}<span class="badge warn">Quote not verified</span>{% endif %}
+              </p>
+              <details class="q-evidence" id="q-{{ q.number }}-evidence">
+                <summary>Evidence and follow-ups<span class="visually-hidden"> for question {{ q.number }}</span></summary>
+                <div class="q-evidence-body">
+                  {% if q.quote %}
+                  <blockquote><p>“{{ q.quote }}”</p>{% if q.location %}<cite>{{ q.location }}</cite>{% endif %}</blockquote>
+                  {% endif %}
+                  {% if q.unverified %}<p class="q-warning">This quote was not found word for word in the paper text; check it before you ask.</p>{% endif %}
+                  <dl>
+                    {% if q.targets %}<dt>Claim it tests</dt><dd>targets {{ q.targets }}</dd>{% endif %}
+                    {% if q.why_it_matters %}<dt>Why it matters</dt><dd>{{ q.why_it_matters }}</dd>{% endif %}
+                    {% if q.decisive_answer %}<dt>An answer that would change my view</dt><dd>{{ q.decisive_answer }}</dd>{% endif %}
+                    {% if q.beyond_rebuttal %}<dt>Beyond the rebuttal</dt><dd>{{ q.beyond_rebuttal }}</dd>{% endif %}
+                  </dl>
+                </div>
+              </details>
+            </div>
+          </li>
+          {% endfor %}
+        </ol>
+      {% elif questions %}
+        <div class="prose">{{ questions.section.content | markdown }}</div>
+      {% elif is_active or is_interrupted %}
+        <div class="placeholder">
+          <p>The questions are written in the last step, once the sections below are done.</p>
+          <span class="skeleton mid" aria-hidden="true"></span><span class="skeleton short" aria-hidden="true"></span>
+        </div>
+      {% else %}
+        <div class="placeholder"><p>This guide has no questions yet. Regenerate it to add them.</p></div>
+      {% endif %}
+    </section>
+
+    {# ---------- 2. Key take-away ---------- #}
+    <section class="guide-block" id="takeaway" aria-labelledby="takeaway-title" tabindex="-1">
+      <div class="block-head"><h2 id="takeaway-title">Key take-away</h2></div>
+      {% if takeaway %}
+      <div class="takeaway prose">{{ takeaway.content | markdown }}</div>
+      {% elif is_active or is_interrupted %}
+      <div class="placeholder"><p>Written in the last step, with the questions.</p><span class="skeleton mid" aria-hidden="true"></span></div>
+      {% else %}
+      <div class="placeholder"><p>No take-away was saved for this guide.</p></div>
+      {% endif %}
+    </section>
+
+    {# ---------- 3. Briefing and background ---------- #}
+    {% if has_content and preparation.short_briefing %}
+    <section class="guide-block" id="briefing" aria-labelledby="prep-briefing-title" tabindex="-1">
+      <div class="block-head"><h2 id="prep-briefing-title">Executive briefing</h2></div>
+      <div class="prose briefing">{{ preparation.short_briefing | markdown }}</div>
     </section>
     {% endif %}
 
-    {% if preparation.prerequisites %}
-    <section class="prep-block" aria-labelledby="prep-prerequisites-title">
-      <h2 class="card-title" id="prep-prerequisites-title">Prerequisites &amp; background</h2>
-      <div class="prep-section-content">{{ preparation.prerequisites | markdown }}</div>
+    {% if has_content and preparation.prerequisites %}
+    <section class="guide-block" id="background" aria-labelledby="prep-prerequisites-title" tabindex="-1">
+      <div class="block-head"><h2 id="prep-prerequisites-title">Prerequisites &amp; background</h2></div>
+      <div class="prose">{{ preparation.prerequisites | markdown }}</div>
     </section>
     {% endif %}
 
-    {% if guide_sections %}
-    <section class="prep-block" aria-labelledby="prep-guide-title">
-      <h2 class="card-title" id="prep-guide-title">Preparation guide</h2>
-      {% for section in guide_sections %}
-      <details class="prep-section" id="section-{{ loop.index }}" open>
+    {# ---------- 4. Section by section ---------- #}
+    <section class="guide-block" id="guide" aria-labelledby="prep-guide-title" tabindex="-1">
+      <div class="block-head">
+        <h2 id="prep-guide-title">Preparation guide</h2>
+        {% if section_titles and ns.done < section_titles|length %}<p class="block-note">{{ ns.done }} of {{ section_titles|length }} sections written</p>{% endif %}
+      </div>
+      {% for index, section in reading %}
+      <details class="prep-section" id="section-{{ index }}" open>
         <summary><h3>{{ section.title }}</h3></summary>
-        <div class="prep-section-content">{{ section.content | markdown }}</div>
+        <div class="prose prep-section-content">{{ section.content | markdown }}</div>
       </details>
       {% endfor %}
+      {% for title in section_titles %}{% if title not in done_titles %}
+      <section class="prep-section is-pending" aria-label="{{ title }} (not written yet)">
+        <h3>{{ title }}</h3>
+        <p class="muted">{% if is_running %}<span class="spinner" aria-hidden="true"></span>Being written…{% else %}Not written yet{% endif %}</p>
+        <span class="skeleton mid" aria-hidden="true"></span>
+      </section>
+      {% endif %}{% endfor %}
+      {% if not reading and not section_titles %}<p class="muted">No sections were saved for this guide.</p>{% endif %}
     </section>
-    {% endif %}
 
-    {% if not is_active and actions.regenerate %}
-    <form id="prep-regenerate-form"
-          action="/prepare/{{ sid }}/{{ row_index }}/regenerate"
-          method="post"
-          class="regen-form">
-      <label class="visually-hidden" for="regenerate-arxiv-query">arXiv or PDF URL / ID</label>
-      <input type="text"
-             id="regenerate-arxiv-query"
-             name="arxiv_query"
-             value="{{ row.paper_url or '' }}"
-             placeholder="Leave blank to reuse the stored title, or paste an arXiv/PDF URL or ID">
-      <button type="submit" id="prep-regenerate-btn" class="secondary">Regenerate preparation</button>
-    </form>
-    {% endif %}
-  {% else %}
-    <div class="empty-state">
-      <h2>No preparation guide yet.</h2>
-      <p class="muted">Generate an AI preparation guide to get a briefing, background, and section-by-section notes for this talk.</p>
-    </div>
-
-    {% if not is_active and actions.generate %}
-    <form id="prep-form"
-          class="gen-form"
-          action="/prepare/{{ sid }}/{{ row_index }}/generate"
-          method="post">
-      <label for="arxiv-query">arXiv or PDF URL / ID <span class="muted">(optional)</span></label>
-      <input type="text"
-             id="arxiv-query"
-             name="arxiv_query"
-             value="{{ row.paper_url or '' }}"
-             placeholder="Leave blank to search by paper title, or paste an arXiv/PDF URL or ID">
-      <p class="field-hint">The app searches arXiv, downloads the PDF, and asks the AI to write each section. The page updates automatically as sections are generated.</p>
-
-      <div class="row-actions">
-        <button type="submit" id="prep-submit">Generate preparation</button>
+    {# ---------- 5. About this guide ---------- #}
+    <section class="about" id="about" aria-labelledby="about-title" tabindex="-1">
+      <h2 id="about-title">About this guide</h2>
+      {% if source %}
+      <dl class="detail-grid">
+        <dt>Source</dt>
+        <dd class="mono">
+          {% if source.arxiv_id %}<a href="{{ source.url }}" rel="noopener noreferrer" target="_blank">{{ source.arxiv_id }}</a>
+          {% else %}<a href="{{ source.pdf_url or source.url }}" rel="noopener noreferrer" target="_blank">PDF</a>{% endif %}
+        </dd>
+        <dt>Published</dt><dd>{{ source.published or "—" }}</dd>
+        <dt>Authors</dt><dd>{{ source.authors | join(", ") if source.authors else "—" }}</dd>
+        <dt>Categories</dt><dd class="mono">{{ source.categories | join(", ") if source.categories else "—" }}</dd>
+        {% if tokens %}<dt>Tokens consumed</dt><dd class="mono">{{ tokens.total_tokens | default(0) }}</dd>{% endif %}
+        {% if duration_seconds is not none %}<dt>Duration</dt><dd class="mono">{{ "%.1f"|format(duration_seconds) }}s</dd>{% endif %}
+      </dl>
+      {% if source.paper_text_truncated %}<p class="field-hint">The paper text was truncated before analysis.</p>{% endif %}
+      {% else %}
+      <dl class="detail-grid">
+        {% if tokens %}<dt>Tokens consumed</dt><dd class="mono">{{ tokens.total_tokens | default(0) }}</dd>{% endif %}
+        {% if duration_seconds is not none %}<dt>Duration</dt><dd class="mono">{{ "%.1f"|format(duration_seconds) }}s</dd>{% endif %}
+      </dl>
+      {% endif %}
+      {% if actions.regenerate and not fix_in_callout %}{{ regenerate_form() }}{% endif %}
+      <div class="prep-footer">
+        <a class="back-link" href="/session/{{ sid }}">&larr; Back to session</a>
+        {% if has_content and actions.clear %}
+        <form id="prep-clear-form" action="/prepare/{{ sid }}/{{ row_index }}/clear" method="post" class="inline-form"
+              data-confirm-title="Clear this preparation guide?"
+              data-confirm-body="Every generated section for this paper is deleted. This cannot be undone."
+              data-confirm-accept="Clear guide">
+          <button type="submit" id="prep-clear-btn" class="danger small">Clear preparation</button>
+        </form>
+        {% endif %}
       </div>
-    </form>
-    {% endif %}
-  {% endif %}
-
-  <div class="prep-footer">
-    <a class="back-link" href="/session/{{ sid }}">&larr; Back to session</a>
-    {% if preparation and actions.clear %}
-    <form id="prep-clear-form"
-          action="/prepare/{{ sid }}/{{ row_index }}/clear"
-          method="post"
-          class="inline-form"
-          data-confirm-title="Clear this preparation guide?"
-          data-confirm-body="Every generated section for this paper is deleted. This cannot be undone."
-          data-confirm-accept="Clear guide">
-      <button type="submit" id="prep-clear-btn" class="danger small">Clear preparation</button>
-    </form>
-    {% endif %}
+    </section>
   </div>
 </div>
-
-<aside class="prep-side" aria-label="Paper details">
-  {% if preparation and preparation.source %}
-  <div class="panel">
-    <h2 class="card-title" id="prep-source-title">Paper source</h2>
-    <dl class="detail-grid">
-      <dt class="muted">arXiv</dt>
-      <dd class="mono">
-        {% if preparation.source.arxiv_id %}
-        <a href="{{ preparation.source.url }}" rel="noopener noreferrer" target="_blank">{{ preparation.source.arxiv_id }}</a>
-        {% else %}
-        <a href="{{ preparation.source.pdf_url or preparation.source.url }}" rel="noopener noreferrer" target="_blank">PDF</a>
-        {% endif %}
-      </dd>
-      <dt class="muted">Published</dt><dd>{{ preparation.source.published or "—" }}</dd>
-      <dt class="muted">Authors</dt><dd>{{ preparation.source.authors | join(", ") if preparation.source.authors else "—" }}</dd>
-      <dt class="muted">Categories</dt><dd class="mono">{{ preparation.source.categories | join(", ") if preparation.source.categories else "—" }}</dd>
-    </dl>
-    {% if preparation.source.paper_text_truncated %}
-    <p class="field-hint">The paper text was truncated before analysis.</p>
-    {% endif %}
-  </div>
+{% elif not generation_error %}
+<section class="empty-state" aria-labelledby="empty-title">
+  <h2 id="empty-title">{% if is_active %}Getting started{% else %}No preparation guide yet.{% endif %}</h2>
+  {% if is_active %}
+  <p class="muted">The paper is being looked up. Sections appear here as they are written.</p>
+  {% else %}
+  <p>Generate a guide for this talk. It takes about two minutes and gives you, in this order:</p>
+  <ul>
+    <li><strong>questions to ask the speaker</strong>, each with the quote it rests on,</li>
+    <li>the key take-away and a short briefing,</li>
+    <li>background and section-by-section notes on the paper.</li>
+  </ul>
+  {% if actions.generate %}{{ generate_form() }}{% endif %}
   {% endif %}
-  {% set tokens_used = tokens %}
-  {% set usage_duration = duration_seconds %}
-  {% if (tokens_used or usage_duration is not none) and not is_active %}
-  <div class="panel">
-    <h2 class="card-title">LLM usage</h2>
-    {% if tokens_used %}
-    <p class="field-hint">Tokens consumed: {{ tokens_used.total_tokens | default(0) }}</p>
-    {% endif %}
-    {% if usage_duration is not none %}
-    <p class="field-hint" style="margin-top: var(--s1)">Duration: {{ "%.1f"|format(usage_duration) }}s</p>
-    {% endif %}
-  </div>
-  {% endif %}
-  {% if guide_sections or section_titles %}
-  <div class="panel toc-panel">
-    <h2 class="card-title">On this page</h2>
-    <ul class="toc">
-      {% for section in guide_sections %}
-      <li><a href="#section-{{ loop.index }}">{{ section.title }}</a></li>
-      {% endfor %}
-      {% for title in section_titles %}
-      {% if title not in guide_sections | map(attribute="title") | list %}
-      <li>{{ title }}</li>
-      {% endif %}
-      {% endfor %}
-    </ul>
-  </div>
-  {% endif %}
-</aside>
+</section>
+{% endif %}
 </div>
 
 <div class="chat-dock">
-  <button type="button" id="chat-toggle" aria-expanded="false" aria-controls="chat-panel"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 11.5a7.5 7.5 0 0 1-10.9 6.7L4 19l.9-4.6A7.5 7.5 0 1 1 20 11.5z"/></svg>Ask about this paper</button>
-  <aside id="chat-panel" hidden role="dialog" aria-labelledby="chat-title">
+  <button type="button" id="chat-toggle" aria-expanded="false" aria-controls="chat-panel"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 11.5a7.5 7.5 0 0 1-10.9 6.7L4 19l.9-4.6A7.5 7.5 0 1 1 20 11.5z"/></svg><span class="chat-toggle-label">Ask about this paper</span></button>
+  <div id="chat-panel" hidden role="dialog" aria-modal="false" aria-labelledby="chat-title">
     <div class="chat-head">
       <h2 class="card-title" id="chat-title">Ask about this paper <span class="chat-ai" aria-hidden="true">AI</span></h2>
       <button type="button" id="chat-close" aria-label="Close chat"><svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18"/></svg></button>
@@ -333,11 +510,11 @@
       <textarea id="chat-input" rows="2" placeholder="Ask a question about this paper…"></textarea>
       <div class="chat-actions">
         <button type="submit" id="chat-send">Send</button>
-        <button type="button" id="chat-clear" class="danger" aria-label="Clear conversation">Clear</button>
+        <button type="button" id="chat-clear" class="danger">Clear conversation</button>
       </div>
       <p id="chat-status" class="muted" role="status"></p>
     </form>
-  </aside>
+  </div>
 </div>
 
 {% if is_active %}
@@ -356,12 +533,12 @@
         var active = document.activeElement;
         var activeId = active && cur.contains(active) ? active.id : null;
         var before = {}, openIds = [];
-        cur.querySelectorAll("details.prep-section").forEach(function (d) {
+        cur.querySelectorAll("details[id]").forEach(function (d) {
           before[d.id] = true;
           if (d.open) openIds.push(d.id);
         });
         cur.innerHTML = next.innerHTML;
-        cur.querySelectorAll("details.prep-section").forEach(function (d) {
+        cur.querySelectorAll("details[id]").forEach(function (d) {
           if (before[d.id]) d.open = openIds.indexOf(d.id) !== -1;
         });
         if (activeId) {
@@ -369,6 +546,7 @@
           if (again) again.focus();
         }
         if (window.initGuideNav) window.initGuideNav();
+        if (window.initCopyQuestions) window.initCopyQuestions();
       });
   }
 
@@ -394,26 +572,59 @@
 </script>
 {% endif %}
 <script>
+  /* Highlight the contents entry for the block in view. */
   window.initGuideNav = function () {
     if (window._guideObs) window._guideObs.disconnect();
-    var links = document.querySelectorAll(".toc a[href^='#section-']");
+    var links = document.querySelectorAll(".guide-nav a[href^='#']");
     if (!links.length || !("IntersectionObserver" in window)) return;
     var byId = {};
     links.forEach(function (a) { byId[a.getAttribute("href").slice(1)] = a; });
     window._guideObs = new IntersectionObserver(function (entries) {
       entries.forEach(function (e) {
-        if (e.isIntersecting) {
+        if (e.isIntersecting && byId[e.target.id]) {
           links.forEach(function (a) { a.removeAttribute("aria-current"); });
           byId[e.target.id].setAttribute("aria-current", "true");
+          if (byId[e.target.id].scrollIntoView && window.matchMedia("(max-width: 1099px)").matches) {
+            var bar = byId[e.target.id].closest("ul");
+            if (bar) bar.scrollLeft = byId[e.target.id].offsetLeft - 16;
+          }
         }
       });
-    }, {rootMargin: "-10% 0px -75% 0px"});
+    }, {rootMargin: "-15% 0px -70% 0px"});
     Object.keys(byId).forEach(function (id) {
       var el = document.getElementById(id);
       if (el) window._guideObs.observe(el);
     });
   };
   window.initGuideNav();
+
+  /* Copy the question stems as a numbered plain-text list. */
+  window.initCopyQuestions = function () {
+    var btn = document.getElementById("copy-questions");
+    var status = document.getElementById("copy-status");
+    if (!btn) return;
+    btn.addEventListener("click", function () {
+      var text = Array.prototype.map.call(document.querySelectorAll(".q-card .q-text"), function (p, i) {
+        return (i + 1) + ". " + p.textContent.trim();
+      }).join("\n\n");
+      var title = document.querySelector(".paper-title");
+      if (title) text = "Questions for: " + title.textContent.trim() + "\n\n" + text;
+      var done = function (ok) {
+        status.textContent = ok ? "Copied " + document.querySelectorAll(".q-card").length + " questions." : "Copy failed. Select the questions and copy them instead.";
+        status.style.color = ok ? "" : "var(--bad)";
+      };
+      if (navigator.clipboard && window.isSecureContext) {
+        navigator.clipboard.writeText(text).then(function () { done(true); }, function () { done(false); });
+      } else {
+        var area = document.createElement("textarea");
+        area.value = text; area.setAttribute("readonly", ""); area.style.position = "fixed"; area.style.opacity = "0";
+        document.body.appendChild(area); area.select();
+        var ok = false; try { ok = document.execCommand("copy"); } catch (e) {}
+        area.remove(); done(ok);
+      }
+    });
+  };
+  window.initCopyQuestions();
 </script>
 <script>
   window.initChatDock = function () {

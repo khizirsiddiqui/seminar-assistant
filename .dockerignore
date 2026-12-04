@@ -6,3 +6,6 @@ data/sessions/
 tests/
 docs/
 .pytest_cache/
+eval/
+ui_audit/
+requirements-dev.txt

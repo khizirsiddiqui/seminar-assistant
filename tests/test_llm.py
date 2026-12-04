@@ -208,7 +208,7 @@ def test_preparation_closing_is_one_request_and_includes_other_titles(monkeypatc
 
     class FakeResp:
         choices = [type("C", (), {"message": type("M", (), {"content": json.dumps({
-            "questions": "- Why?",
+            "questions": [{"tag": "baseline", "claim_ids": ["C1"], "question": "Why?"}],
             "take_away": "The idea.",
             "short_briefing": "A briefing.",
             "prerequisites": "Some background.",
@@ -226,18 +226,25 @@ def test_preparation_closing_is_one_request_and_includes_other_titles(monkeypatc
     paper = {"title": "Test paper", "authors": [], "published": "", "categories": [],
              "abstract": "", "paper_text": "Some paper text."}
 
-    closing = llm_mod.generate_preparation_closing(paper, ["Background", "Method"])
+    claims = [{"id": "C1", "claim": "A claim.", "artifact": "Table 1", "quote": "Some paper text.",
+               "location": "Intro", "assumptions": []}]
+    closing = llm_mod.generate_preparation_closing(paper, ["Background", "Method"], claims=claims)
 
-    assert closing == {"questions": "- Why?", "take_away": "The idea.",
+    assert closing == {"questions": [{"tag": "baseline", "claim_ids": ["C1"], "question": "Why?"}],
+                       "take_away": "The idea.",
                        "short_briefing": "A briefing.", "prerequisites": "Some background."}
     assert len(captured) == 1
-    assert "The other sections of this guide are: Background, Method" in captured[0]["messages"][1]["content"]
+    user = captured[0]["messages"][1]["content"]
+    assert "The other sections of this guide are: Background, Method" in user
+    # The claim map follows the task, so the paper prefix stays shared with other calls.
+    assert user.index("Paper text:") < user.index("Task:") < user.index("Claim–evidence map")
 
 
 def test_preparation_closing_requires_every_text_field(monkeypatch):
     class FakeResp:
         choices = [type("C", (), {"message": type("M", (), {"content": json.dumps({
-            "questions": "- Why?", "take_away": "", "short_briefing": "A briefing."})})})()]
+            "questions": [{"question": "Why?"}], "take_away": "",
+            "short_briefing": "A briefing."})})})()]
 
     class FakeCompletions:
         def create(self, **kwargs):
@@ -389,3 +396,77 @@ def test_answer_question_rejects_empty_content(monkeypatch):
     monkeypatch.setattr(llm_mod, "_client", lambda: FakeClient())
     with pytest.raises(ValueError, match="LLM chat response was empty."):
         llm_mod.answer_question("context", [{"role": "user", "content": "hi"}])
+
+
+def _recording_client(monkeypatch, payload):
+    captured = []
+
+    class FakeResp:
+        choices = [type("C", (), {"message": type("M", (), {"content": json.dumps(payload)})})()]
+
+    class FakeCompletions:
+        def create(self, **kwargs):
+            captured.append(kwargs)
+            return FakeResp()
+
+    class FakeClient:
+        chat = type("Chat", (), {"completions": FakeCompletions()})()
+
+    monkeypatch.setattr(llm_mod, "_client", lambda: FakeClient())
+    return captured
+
+
+PAPER = {"title": "Test paper", "authors": [], "published": "", "categories": [],
+         "abstract": "", "paper_text": "Some paper text.", "source_kind": "latex",
+         "versions": {"versions": [{"version": "v1", "date": "2023-09-28"},
+                                   {"version": "v2", "date": "2024-04-12"}],
+                      "comments": "ICLR 2024"}}
+
+
+def test_claim_map_request_shares_the_prefix_and_normalizes(monkeypatch):
+    captured = _recording_client(monkeypatch, {"claims": [
+        {"id": "c1", "claim": "Main claim.", "artifact": "Table 1", "quote": "q",
+         "location": "Intro", "assumptions": ["Unstated thing."]},
+        {"claim": ""}]})
+
+    claims = llm_mod.generate_claim_map(PAPER)
+
+    assert claims == [{"id": "C1", "claim": "Main claim.", "artifact": "Table 1", "quote": "q",
+                       "location": "Intro",
+                       "assumptions": [{"text": "Unstated thing.", "stated": False}]}]
+    messages = captured[0]["messages"]
+    assert messages[0]["content"] == llm_mod.PREPARATION_COMMON_PROMPT
+    user = messages[1]["content"]
+    assert user.startswith(llm_mod._preparation_user_message(PAPER))
+    assert "arXiv versions: v1 (2023-09-28), v2 (2024-04-12)" in user
+    assert "converted from the authors' LaTeX source" in user
+
+
+def test_claim_map_without_claims_raises(monkeypatch):
+    _recording_client(monkeypatch, {"claims": []})
+    with pytest.raises(ValueError, match="missing claims"):
+        llm_mod.generate_claim_map(PAPER)
+
+
+def test_closing_appends_reviews_after_the_task(monkeypatch):
+    captured = _recording_client(monkeypatch, {
+        "questions": [{"question": "Q?"}], "take_away": "T", "short_briefing": "B"})
+    discussion = {"available": True,
+                  "reviews": [{"signature": "Reviewer_x", "text": "Weak baselines."}],
+                  "author_responses": [{"signature": "Authors", "text": "Added one."}]}
+
+    llm_mod.generate_preparation_closing(PAPER, claims=[{"id": "C1", "claim": "c"}],
+                                         discussion=discussion)
+
+    user = captured[0]["messages"][1]["content"]
+    assert user.startswith(llm_mod._preparation_user_message(PAPER))
+    assert user.index("Task:") < user.index("Reviewer discussion from OpenReview (with author responses)")
+    assert "[Review by Reviewer_x]\nWeak baselines." in user
+    assert "[Author response by Authors]\nAdded one." in user
+
+
+def test_closing_without_structured_questions_raises(monkeypatch):
+    _recording_client(monkeypatch, {"questions": "- a markdown list", "take_away": "T",
+                                    "short_briefing": "B"})
+    with pytest.raises(ValueError, match="missing questions"):
+        llm_mod.generate_preparation_closing(PAPER)

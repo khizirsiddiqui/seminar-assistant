@@ -18,9 +18,11 @@ Inside `preparation/`:
 
 | Path | Contents |
 |---|---|
-| `<row>.state.json` | Generation state: `status`, `run_id`, `interrupted`, `phase`, `section_titles`, `section_done`, `completed_requests`, `total_requests`, `error`. |
-| `<row>.sections/<i>.json` | One file per generated section, index-named and safe for concurrent writers. |
-| `<row>.json` | The final preparation guide, written when generation completes. |
+| `<row>.state.json` | Generation state: `status`, `run_id`, `interrupted`, `phase`, `section_titles`, `section_done`, `claims_done`, `completed_requests`, `total_requests`, `quote_verification`, `error`. |
+| `<row>.sections/<i>.json` | One file per generated section, index-named and safe for concurrent writers. The questions section also holds the structured `questions` with their verification results. |
+| `<row>.claims.json` | The claim–evidence map (`claims`, each with `quote_verified`) and its `verification` summary. |
+| `<row>.sources/` | Raw sources: `text.txt` (full untruncated text used for quote checks), `source.tex` (flattened LaTeX), `versions.json` (arXiv version history and comments), `openreview.json` (reviews, author responses, meta-reviews, or why they were unavailable). |
+| `<row>.json` | The final preparation guide, written when generation completes; includes `quote_verification`. |
 | `<row>.paper.txt` | Persisted paper text, reused as chat context. |
 | `<row>.chat.json` | Chat record with `messages` and `links`. |
 

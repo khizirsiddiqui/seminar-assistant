@@ -62,7 +62,8 @@ def test_prepare_links_name_their_paper(tmp_path, monkeypatch):
                 follow_redirects=False)
 
     page = client.get(f"/session/{sid}").text
-    assert 'aria-label="Prepare guide for Attention Is All You Need"' in page
+    # The visible label starts the accessible name (WCAG 2.5.3); the title is visually hidden.
+    assert 'Prepare<span class="visually-hidden"> guide for Attention Is All You Need</span></a>' in page
 
 
 def test_heading_outline_has_no_gaps(tmp_path, monkeypatch):

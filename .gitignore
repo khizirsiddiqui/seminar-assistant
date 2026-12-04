@@ -3,3 +3,8 @@
 data/
 __pycache__/
 .pytest_cache/
+
+# Local-only tooling (not part of the repo)
+eval/
+ui_audit/
+requirements-dev.txt

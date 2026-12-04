@@ -14,7 +14,7 @@ from markupsafe import Markup
 from fastapi.responses import JSONResponse, RedirectResponse, Response
 from fastapi.templating import Jinja2Templates
 
-from app import arxiv, llm, storage
+from app import arxiv, llm, questions, storage
 from app import state as sm
 from app.config import (
     LOCKED_SOURCES,
@@ -210,7 +210,45 @@ async def _load_prepare_row(sid: str, row_index: int) -> tuple[list[dict], dict,
     return rows, rows[row_index], None
 
 
-def _source_from_paper(paper: dict) -> dict:
+def _openreview_summary(discussion: dict | None) -> dict | None:
+    if not discussion:
+        return None
+    summary = {key: discussion.get(key) for key in ("forum_id", "url", "venue", "available",
+                                                     "reason") if discussion.get(key) is not None}
+    for key in ("reviews", "author_responses", "meta_reviews"):
+        summary[key] = len(discussion.get(key) or [])
+    return summary
+
+
+def _source_text(paper: dict) -> str:
+    """The full, untruncated text quotes are verified against."""
+    return paper.get("source_text") or paper.get("paper_text") or ""
+
+
+def _fetch_discussion(paper: dict, query: str) -> dict | None:
+    """OpenReview reviews and rebuttals; missing access never fails the guide."""
+    try:
+        return arxiv.fetch_openreview(paper, query)
+    except Exception:
+        logger.warning("Could not fetch OpenReview discussion for %r", paper.get("title"),
+                       exc_info=True)
+        return None
+
+
+def _save_sources(sid: str, row_index: int, paper: dict, discussion: dict | None) -> None:
+    """Keep the raw sources next to the guide: full text, LaTeX, versions, reviews."""
+    text = _source_text(paper)
+    if text:
+        storage.save_source_file(sid, row_index, "text.txt", text)
+    if paper.get("latex_source"):
+        storage.save_source_file(sid, row_index, "source.tex", paper["latex_source"])
+    if paper.get("versions"):
+        storage.save_source_file(sid, row_index, "versions.json", paper["versions"])
+    if discussion:
+        storage.save_source_file(sid, row_index, "openreview.json", discussion)
+
+
+def _source_from_paper(paper: dict, discussion: dict | None = None) -> dict:
     return {
         "arxiv_id": paper["arxiv_id"],
         "url": paper["url"],
@@ -222,6 +260,9 @@ def _source_from_paper(paper: dict) -> dict:
         "abstract": paper["abstract"],
         "paper_text_chars": len(paper["paper_text"]),
         "paper_text_truncated": paper["paper_text_truncated"],
+        "source_kind": paper.get("source_kind") or "pdf",
+        "versions": (paper.get("versions") or {}).get("versions") or [],
+        "openreview": _openreview_summary(discussion),
     }
 
 
@@ -252,10 +293,10 @@ def _generate_one_section(sid: str, row_index: int, paper: dict, section: dict,
         llm.clear_usage_callback()
 
 
-def _generate_closing(sid: str, row_index: int, paper: dict, section_titles: list[str],
-                      usage_callback, save_closing) -> None:
-    """Generate the fixed sections and the executive briefing with a single request."""
-    ai_count = len(section_titles)
+def _generate_claims(sid: str, row_index: int, paper: dict, usage_callback,
+                     save_claims) -> None:
+    """Build the claim–evidence map in a worker thread, concurrently with the titles
+    request, and verify each claim's quote against the source text."""
     state_lock = sm.lock_for(sid, row_index)
     try:
         llm.set_usage_callback(usage_callback)
@@ -263,12 +304,65 @@ def _generate_closing(sid: str, row_index: int, paper: dict, section_titles: lis
             current = storage.load_generation_state(sid, row_index)
         if sm.status_of(current) is sm.GenerationStatus.PAUSED:
             return
-        closing = llm.generate_preparation_closing(paper, section_titles)
-        sections = [{"title": title, "content": closing[key]}
-                    for title, key in zip(llm.FIXED_SECTION_TITLES, ("questions", "take_away"))]
-        save_closing(sections, closing["short_briefing"], closing["prerequisites"])
+        claims = llm.generate_claim_map(paper)
+        verification = questions.verify_claims(claims, questions.SourceIndex(_source_text(paper)))
+        save_claims(claims, verification)
     finally:
         llm.clear_usage_callback()
+
+
+def _generate_closing(sid: str, row_index: int, paper: dict, section_titles: list[str],
+                      discussion: dict | None, usage_callback, save_closing) -> None:
+    """Generate the fixed sections and the executive briefing with a single request,
+    then verify the questions' quotes and render them."""
+    state_lock = sm.lock_for(sid, row_index)
+    try:
+        llm.set_usage_callback(usage_callback)
+        with state_lock:
+            current = storage.load_generation_state(sid, row_index)
+        if sm.status_of(current) is sm.GenerationStatus.PAUSED:
+            return
+        claims_record = storage.load_claims(sid, row_index) or {}
+        claims = claims_record.get("claims") or []
+        closing = llm.generate_preparation_closing(paper, section_titles, claims=claims,
+                                                   discussion=discussion)
+        finished = questions.finalize(closing["questions"], claims, _source_text(paper),
+                                      llm.has_rebuttals(discussion))
+        verification = {**finished["verification"], **(claims_record.get("verification") or {})}
+        sections = [
+            {"title": llm.FIXED_SECTION_TITLES[0], "content": finished["markdown"],
+             "questions": finished["items"]},
+            {"title": llm.FIXED_SECTION_TITLES[1], "content": closing["take_away"]},
+        ]
+        save_closing(sections, closing["short_briefing"], closing["prerequisites"],
+                     verification)
+    finally:
+        llm.clear_usage_callback()
+
+
+def rerender_questions(sid: str, row_index: int) -> bool:
+    """Re-render a guide's questions section from its saved structured questions and
+    claim map, without any LLM call (e.g. after the rendering changes). Returns whether
+    anything was rewritten. Refuses while a worker owns the guide."""
+    if sm.run_active(sid, row_index):
+        raise sm.InvalidTransition("Wait for this guide to finish before re-rendering it.")
+    with sm.lock_for(sid, row_index):
+        state = storage.load_generation_state(sid, row_index) or {}
+        index = len(state.get("section_titles") or [])
+        sections = storage.load_sections(sid, row_index)
+        section = next((s for s in sections if s.get("title") == llm.FIXED_SECTION_TITLES[0]),
+                        None)
+        if not section or not isinstance(section.get("questions"), list):
+            return False
+        claims = (storage.load_claims(sid, row_index) or {}).get("claims") or []
+        section["content"] = questions.rerender(section["questions"], claims)
+        storage.save_section(sid, row_index, index, section)
+        record = storage.load_preparation(sid, row_index)
+        if record is not None:
+            record["sections"] = [section if s.get("title") == section["title"] else s
+                                  for s in record.get("sections") or []]
+            storage.save_preparation(sid, row_index, record)
+        return True
 
 
 def _run_preparation(sid: str, row_index: int, query: str, row: dict,
@@ -327,9 +421,11 @@ def _run_preparation(sid: str, row_index: int, query: str, row: dict,
                 return
             paper = arxiv.extract_paper(paper)
 
-        source = _source_from_paper(paper)
+        discussion = _fetch_discussion(paper, query)
+        source = _source_from_paper(paper, discussion)
         if paper.get("paper_text"):
             storage.save_paper_text(sid, row_index, paper["paper_text"])
+        _save_sources(sid, row_index, paper, discussion)
 
         state = storage.load_generation_state(sid, row_index)
         if state is None:
@@ -356,27 +452,54 @@ def _run_preparation(sid: str, row_index: int, query: str, row: dict,
         if sm.status_of(state) is sm.GenerationStatus.PAUSED:
             return
 
-        if not state.get("section_titles"):
-            sm.set_phase(sid, row_index, sm.GenerationPhase.TITLES)
-            section_titles = llm.generate_preparation_section_titles(paper)
+        def _save_claims(claims, verification):
             with state_lock:
+                storage.save_claims(sid, row_index, {"claims": claims,
+                                                     "verification": verification})
                 persisted = storage.load_generation_state(sid, row_index) \
                     or sm.new_preparation_state(query)
-                persisted["status"] = (
-                    sm.GenerationStatus.PAUSED.value
-                    if sm.status_of(persisted) is sm.GenerationStatus.PAUSED
-                    else sm.GenerationStatus.RUNNING.value)
-                persisted["section_titles"] = section_titles
+                persisted["claims_done"] = True
                 persisted["completed_requests"] = persisted.get("completed_requests", 0) + 1
+                with tokens_lock:
+                    persisted["tokens"] = dict(tokens)
+                persisted["duration_seconds"] = time.monotonic() - started
                 storage.save_generation_state(sid, row_index, persisted)
-                state = persisted
-        else:
-            section_titles = state["section_titles"]
+
+        # The closing request needs the claim map; a guide whose closing already ran
+        # (saved before claim maps existed) does not.
+        claims_needed = not state.get("claims_done") and not state.get("short_briefing")
+        if not state.get("section_titles") or claims_needed:
+            sm.set_phase(sid, row_index, sm.GenerationPhase.TITLES)
+        # The claim map does not depend on the section titles, so both requests run at
+        # once; the section pool below starts after both are saved.
+        with ThreadPoolExecutor(max_workers=1) as claims_pool:
+            claims_future = (claims_pool.submit(_generate_claims, sid, row_index, paper,
+                                                _on_usage, _save_claims)
+                             if claims_needed else None)
+            if not state.get("section_titles"):
+                section_titles = llm.generate_preparation_section_titles(paper)
+                with state_lock:
+                    persisted = storage.load_generation_state(sid, row_index) \
+                        or sm.new_preparation_state(query)
+                    persisted["status"] = (
+                        sm.GenerationStatus.PAUSED.value
+                        if sm.status_of(persisted) is sm.GenerationStatus.PAUSED
+                        else sm.GenerationStatus.RUNNING.value)
+                    persisted["section_titles"] = section_titles
+                    persisted["completed_requests"] = persisted.get("completed_requests", 0) + 1
+                    storage.save_generation_state(sid, row_index, persisted)
+                    state = persisted
+            else:
+                section_titles = state["section_titles"]
+            if claims_future is not None:
+                claims_future.result()
 
         sm.set_phase(sid, row_index, sm.GenerationPhase.SECTIONS)
         with state_lock:
             state = storage.load_generation_state(sid, row_index) or state
-            state["total_requests"] = 1 + len(section_titles) + 1
+            state["total_requests"] = sm.total_requests(len(section_titles))
+            if not claims_needed and not state.get("claims_done"):
+                state["claims_done"] = True
             if sm.status_of(state) is not sm.GenerationStatus.PAUSED:
                 state["status"] = sm.GenerationStatus.RUNNING.value
             state["tokens"] = dict(tokens)
@@ -403,13 +526,14 @@ def _run_preparation(sid: str, row_index: int, query: str, row: dict,
                 storage.save_section(sid, row_index, idx, section)
                 done = sm.normalize_section_done(state, section_count)
                 done[idx] = True
-                state["completed_requests"] = sm.completed_requests(done, ai_count)
+                state["completed_requests"] = sm.completed_requests(
+                    done, ai_count, bool(state.get("claims_done")))
                 with tokens_lock:
                     state["tokens"] = dict(tokens)
                 state["duration_seconds"] = time.monotonic() - started
                 storage.save_generation_state(sid, row_index, state)
 
-        def _save_closing(sections, short_briefing, prerequisites):
+        def _save_closing(sections, short_briefing, prerequisites, verification):
             with state_lock:
                 state = storage.load_generation_state(sid, row_index) \
                     or sm.new_preparation_state(query)
@@ -420,7 +544,9 @@ def _run_preparation(sid: str, row_index: int, query: str, row: dict,
                     done[i] = True
                 state["short_briefing"] = short_briefing
                 state["prerequisites"] = prerequisites
-                state["completed_requests"] = sm.completed_requests(done, ai_count)
+                state["quote_verification"] = verification
+                state["completed_requests"] = sm.completed_requests(
+                    done, ai_count, bool(state.get("claims_done")))
                 with tokens_lock:
                     state["tokens"] = dict(tokens)
                 state["duration_seconds"] = time.monotonic() - started
@@ -437,7 +563,7 @@ def _run_preparation(sid: str, row_index: int, query: str, row: dict,
                                            idx, _on_usage, _save_section))
             if not (all(state["section_done"][ai_count:]) and state.get("short_briefing")):
                 futures.append(pool.submit(_generate_closing, sid, row_index, paper, section_titles,
-                                           _on_usage, _save_closing))
+                                           discussion, _on_usage, _save_closing))
             for future in futures:
                 future.result()
 
@@ -452,6 +578,7 @@ def _run_preparation(sid: str, row_index: int, query: str, row: dict,
             "short_briefing": state.get("short_briefing", ""),
             "prerequisites": state.get("prerequisites", ""),
             "sections": storage.load_sections(sid, row_index),
+            "quote_verification": state.get("quote_verification") or {},
             "tokens": dict(tokens),
             "duration_seconds": time.monotonic() - started,
         }

@@ -21,10 +21,10 @@ Key flows:
 
 1. **Parse**: uploaded file or pasted text → `extract_text` (PDF via PyMuPDF, otherwise raw text) → `llm.parse_schedule` (JSON mode) → parsed rows persisted.
 2. **Generate**: user selects rows → `ics.build_calendar` groups same-date rows into one `.ics` VEVENT → selection + ICS saved.
-3. **Prepare**: a background `threading.Thread` resolves the paper (arXiv search or direct article/PDF URL), downloads/truncates paper text, and:
-   - asks the LLM for section titles,
+3. **Prepare**: a background `threading.Thread` resolves the paper (arXiv search or direct article/PDF URL), fetches raw sources (arXiv LaTeX e-print with PDF fallback, version history, OpenReview reviews/rebuttals; saved under `preparation/<row>.sources/`), and:
+   - asks the LLM for section titles and, concurrently, for the claim–evidence map (`_generate_claims` → `llm.generate_claim_map`, saved to `<row>.claims.json`),
    - appends two fixed sections (`Questions Worth Asking the Speaker`, `Key Take-Away`),
-   - runs the AI sections concurrently with `ThreadPoolExecutor(max_workers=4)` via `_generate_one_section`, alongside one closing request (`_generate_closing` → `llm.generate_preparation_closing`) that writes both fixed sections and the executive briefing,
+   - runs the AI sections concurrently with `ThreadPoolExecutor(max_workers=4)` via `_generate_one_section`, alongside one closing request (`_generate_closing` → `llm.generate_preparation_closing`) that writes both fixed sections and the executive briefing; its structured questions are verified and rendered by `app/questions.py` (unverified quotes are dropped; the match rate goes into the record),
    - saves each section individually under `preparation/<row>.sections/<i>.json`,
    - if not paused, writes the final `preparation/<row>.json` and marks state `complete`.
 
@@ -35,10 +35,11 @@ Key flows:
 Generation state lives in `preparation/<row_index>.state.json`:
 - `status`: `running` → `paused` / `complete` / `error` (persisted values are frozen)
 - `run_id` / `interrupted`: a persisted `running` with no live worker reconciles to `paused` + `interrupted`
-- `phase`: `resolving` / `titles` / `sections` / `finishing`
+- `phase`: `resolving` / `titles` (titles + claim map) / `sections` / `finishing`
+- `claims_done`: the claim map is saved; resume does not repeat it
 - `section_done`: boolean list, one entry per section including the 2 fixed ones (resume skips `True` AI entries; the two fixed entries are set together by the closing request)
-- `completed_requests = 1 + done AI sections + 1 if the closing request is done` (`state.completed_requests`)
-- `total_requests = 1 + len(section_titles) + 1` (titles + AI sections + closing)
+- `completed_requests = 1 + 1 if claims_done + done AI sections + 1 if the closing request is done` (`state.completed_requests`)
+- `total_requests = 1 + 1 + len(section_titles) + 1` (titles + claim map + AI sections + closing; `state.total_requests`)
 
 Pause/resume:
 - `pause` only flips `running → paused`; in-flight section workers finish and save.
@@ -82,6 +83,7 @@ Required env vars (see `.env.example`; loaded by `app/config.py` from `.env`):
 - `LLM_API_KEY` (required for real LLM calls)
 - `LLM_MODEL` (default `gpt-4o-mini`)
 - `ARXIV_TIMEOUT_SECONDS` (default `20`)
+- `OPENREVIEW_TOKEN`, or `OPENREVIEW_USERNAME` + `OPENREVIEW_PASSWORD` (optional; reading OpenReview forums may require them)
 
 ## Code Conventions & Common Patterns
 
@@ -103,7 +105,8 @@ Required env vars (see `.env.example`; loaded by `app/config.py` from `.env`):
 - Background preparation runs in a daemon thread; tests poll persisted state rather than waiting on the thread object.
 
 ### Rendering
-- UI style (flat 2px-bordered surfaces, no shadows, light only) is defined by the shared tokens and components in `templates/base.html`.
+- UI style (flat 2px-bordered surfaces, no shadows, light only) is defined by the shared tokens and components in `templates/base.html`: Source Serif 4 for prose (`.prose`, capped at `--measure` = 68ch), Inter for UI, IBM Plex Mono for code. Every colour pair is AA; keep it that way when changing a token.
+- The guide page leads with the questions: `state.guide_parts` splits sections by `llm.FIXED_SECTION_TITLES` into `questions` (structured cards from `questions.cards`, Markdown fallback for old guides), `takeaway` and `reading`; templates must not match section titles themselves.
 - `render_markdown` in `app/main.py` converts Markdown and sanitizes with `bleach` (allowed tags/attrs/protocols; fenced code + sane lists). Registered as the Jinja `markdown` filter.
 - LLM prompt guidance matches the allowlist: no headings above level 4, no tables/images/LaTeX.
 - Templates expect `request` in context (Starlette/FastAPI style) and rely on `303` redirects for POST actions.
@@ -120,11 +123,12 @@ Required env vars (see `.env.example`; loaded by `app/config.py` from `.env`):
 | `app/llm.py` | All LLM calls, prompt loading, `threading.local` usage callback, preparation generators. |
 | `app/storage.py` | JSON persistence, session/preparation CRUD, atomic writes. |
 | `app/config.py` | `pydantic-settings` `Settings`; `get_settings()` is `@lru_cache`d. |
-| `app/arxiv.py` | arXiv search, PDF/HTML fetching, paper text extraction (`PDF_TEXT_LIMIT = 100_000` chars). |
-| `app/document_parser.py` | PDF→Markdown (PyMuPDF) and HTML→Markdown (trafilatura) extraction. |
+| `app/arxiv.py` | arXiv search, LaTeX e-print / PDF / HTML fetching, version history, OpenReview forum lookup and discussion (`PDF_TEXT_LIMIT = 100_000`, `LATEX_TEXT_LIMIT = 200_000` chars). |
+| `app/document_parser.py` | PDF→Markdown (PyMuPDF), HTML→Markdown (trafilatura) and LaTeX→text extraction. |
+| `app/questions.py` | Claim/question validation, quote verification against the source text, question rendering. |
 | `app/ics.py` | Calendar generation. |
 | `app/prompts/*.md` | Prompt templates (schedule parsing and all preparation steps). |
-| `templates/prepare.html` | Most backend-coupled template; polls `/prepare/{sid}/{row}` by full page reload every 1s while running/paused. |
+| `templates/prepare.html` | Most backend-coupled template; while running/paused it polls `/prepare/{sid}/{row}/status` every 1s and swaps `.prep-layout` when the version changes. |
 
 ## Runtime/Tooling Preferences
 
@@ -143,7 +147,7 @@ Required env vars (see `.env.example`; loaded by `app/config.py` from `.env`):
 - **Mocking patterns**:
   - LLM client: patch `app.llm._client` with a fake returning canned JSON.
   - arXiv HTTP: patch `arxiv.httpx.Client` with a context-manager fake returning canned `FakeResponse`.
-  - Preparation pipeline: `tests/test_prepare.py::_prepare_mocks` patches `arxiv.find_paper`, `arxiv.extract_paper`, and all `llm.generate_preparation_*` functions; returns a call-tracking dict.
+  - Preparation pipeline: `tests/test_prepare.py::_prepare_mocks` patches `arxiv.find_paper`, `arxiv.extract_paper`, `arxiv.fetch_openreview`, `llm.generate_claim_map` and all `llm.generate_preparation_*` functions; returns a call-tracking dict. Any new network call in the pipeline must be patched there too.
 - **Concurrency tests**: `tests/test_prepare.py` uses `threading.Barrier` / `threading.Event` to prove sections run in parallel and to test pause/resume; helpers like `_wait_preparation_done` and `_wait_state_status` poll persisted state because preparation runs on a background thread.
-- **Suite size**: 53 tests across `test_config`, `test_ics`, `test_storage`, `test_extract`, `test_llm`, `test_routes`, `test_history`, `test_prepare` (largest).
+- **Suite size**: 173 tests; `test_prepare` is the largest, `test_sources` covers e-print/versions/OpenReview parsing and `test_questions` quote verification and rendering.
 - **Expectation**: run `pytest tests/` before finishing changes; all tests should pass.

@@ -13,7 +13,7 @@
 | `app/extract.py` | Converts an uploaded file/PDF or raw text to Markdown for parsing. |
 | `app/ics.py` | Calendar generation. |
 | `app/prompts/*.md` | Prompt templates for schedule parsing and every preparation step. |
-| `templates/` | Jinja2 server-rendered UI (extends `base.html`). |
+| `templates/` | Jinja2 server-rendered UI (extends `base.html`, which holds the design tokens and shared components). |
 | `docs/` | User documentation and screenshots. |
 | `tests/` | pytest suite, one module per feature area; `tests/fixtures/sample.pdf` is a binary fixture. |
 | `data/sessions/` | Runtime JSON storage (gitignored; one 12-hex dir per session). |

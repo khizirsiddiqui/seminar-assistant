@@ -40,7 +40,7 @@ import uuid
 from datetime import datetime
 from enum import Enum
 
-from app import storage
+from app import llm, questions, storage
 
 logger = logging.getLogger("seminar.state")
 
@@ -112,7 +112,7 @@ _FALLBACK_MESSAGES = {
 
 _PHASE_LABELS = {
     GenerationPhase.RESOLVING.value: "Looking up the paper",
-    GenerationPhase.TITLES.value: "Choosing sections",
+    GenerationPhase.TITLES.value: "Choosing sections and mapping claims",
     GenerationPhase.SECTIONS.value: "Writing sections",
     GenerationPhase.FINISHING.value: "Finishing up",
 }
@@ -174,10 +174,12 @@ def new_preparation_state(query: str) -> dict:
         "source": {},
         "section_titles": [],
         "section_done": [],
+        "claims_done": False,
         "completed_requests": 0,
         "total_requests": 0,
         "short_briefing": "",
         "prerequisites": "",
+        "quote_verification": {},
         "tokens": {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0,
                    "cached_tokens": 0},
         "duration_seconds": 0,
@@ -204,9 +206,17 @@ def normalize_section_done(state: dict, section_count: int) -> list[bool]:
     return done
 
 
-def completed_requests(section_done: list[bool], ai_count: int) -> int:
-    """Titles request, plus each finished AI section, plus the closing request."""
-    return 1 + sum(section_done[:ai_count]) + (1 if all(section_done[ai_count:]) else 0)
+def completed_requests(section_done: list[bool], ai_count: int,
+                       claims_done: bool = False) -> int:
+    """Titles request, plus the claim-map request, plus each finished AI section, plus
+    the closing request."""
+    return (1 + (1 if claims_done else 0) + sum(section_done[:ai_count])
+            + (1 if all(section_done[ai_count:]) else 0))
+
+
+def total_requests(ai_count: int) -> int:
+    """Titles + claim map + one request per AI section + closing."""
+    return 1 + 1 + ai_count + 1
 
 
 def revision(state: dict | None) -> str:
@@ -332,6 +342,8 @@ def begin_generation(sid: str, row_index: int, query: str) -> str | None:
             storage.clear_sections(sid, row_index)
             storage.clear_chat(sid, row_index)
             storage.clear_paper_text(sid, row_index)
+            storage.clear_claims(sid, row_index)
+            storage.clear_sources(sid, row_index)
             state = new_preparation_state(query)
             state["run_id"] = run_id
             storage.save_generation_state(sid, row_index, state)
@@ -398,6 +410,8 @@ def clear(sid: str, row_index: int) -> None:
         storage.clear_generation_state(sid, row_index)
         storage.clear_chat(sid, row_index)
         storage.clear_paper_text(sid, row_index)
+        storage.clear_claims(sid, row_index)
+        storage.clear_sources(sid, row_index)
 
 
 def set_phase(sid: str, row_index: int, phase: GenerationPhase) -> None:
@@ -433,7 +447,11 @@ def guide_status(sid: str, row_index: int) -> GuideStatus:
     if status is GenerationStatus.ERROR:
         return GuideStatus.FAILED
     if status is GenerationStatus.RUNNING:
-        return GuideStatus.INTERRUPTED if interrupted else GuideStatus.RUNNING
+        # A run with no live worker is what ``reconcile`` turns into paused +
+        # interrupted; report it that way without writing, so list views agree with
+        # the guide page before it has been opened.
+        orphaned = bool(state.get("run_id")) and not run_active(sid, row_index)
+        return GuideStatus.INTERRUPTED if interrupted or orphaned else GuideStatus.RUNNING
     if status is GenerationStatus.PAUSED:
         return GuideStatus.INTERRUPTED if interrupted else GuideStatus.PAUSED
     if status is GenerationStatus.COMPLETE:
@@ -441,6 +459,29 @@ def guide_status(sid: str, row_index: int) -> GuideStatus:
     if storage.load_sections(sid, row_index):
         return GuideStatus.PARTIAL
     return GuideStatus.MISSING
+
+
+def guide_parts(sid: str, row_index: int, guide_sections: list[dict]) -> dict:
+    """Split a guide into what the reader needs first and what they read up on.
+
+    ``questions`` is ``None`` until the closing request has written it; otherwise it
+    holds the section and, for guides with structured questions, ``cards`` (see
+    ``questions.cards``). ``reading`` keeps each AI section's 1-based position, which
+    is its ``section-N`` anchor."""
+    questions_title, takeaway_title = llm.FIXED_SECTION_TITLES
+    by_title = {s.get("title"): s for s in guide_sections}
+    q_section = by_title.get(questions_title)
+    q_view = None
+    if q_section is not None:
+        items = q_section.get("questions")
+        q_view = {"section": q_section, "cards": None, "flagged": False, "hidden": 0}
+        if isinstance(items, list) and items:
+            claims = (storage.load_claims(sid, row_index) or {}).get("claims") or []
+            q_view.update(questions.cards(items, claims))
+        q_view["count"] = len(q_view["cards"]) if q_view["cards"] is not None else None
+    reading = [(i, s) for i, s in enumerate(guide_sections, start=1)
+               if s.get("title") not in llm.FIXED_SECTION_TITLES]
+    return {"questions": q_view, "takeaway": by_title.get(takeaway_title), "reading": reading}
 
 
 def prepare_view(sid: str, row_index: int) -> dict:
@@ -483,6 +524,7 @@ def prepare_view(sid: str, row_index: int) -> dict:
 
     phase = phase_of(state)
     return {
+        **guide_parts(sid, row_index, guide_sections),
         "state": state,
         "sections": sections,
         "preparation": preparation,

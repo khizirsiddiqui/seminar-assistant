@@ -8,6 +8,7 @@ from pathlib import Path
 
 from openai import APIConnectionError, APIStatusError, APITimeoutError, OpenAI
 
+from app import questions
 from app.config import get_settings
 
 PROMPT_DIR = Path(__file__).parent / "prompts"
@@ -162,6 +163,7 @@ PREPARATION_SYSTEM_PROMPT = load_prompt("preparation_sections.md")
 PREPARATION_SECTION_SYSTEM_PROMPT = load_prompt("preparation_section.md")
 PREPARATION_CLOSING_SYSTEM_PROMPT = load_prompt("preparation_closing.md")
 PREPARATION_COMMON_PROMPT = load_prompt("preparation_common.md")
+PREPARATION_CLAIMS_SYSTEM_PROMPT = load_prompt("preparation_claims.md")
 CHAT_SYSTEM_PROMPT = load_prompt("preparation_chat.md")
 
 
@@ -181,6 +183,15 @@ def _preparation_user_message(paper: dict) -> str:
         abstract=paper.get("abstract", ""),
         paper_text=paper.get("paper_text", ""),
     )
+    history = paper.get("versions") or {}
+    versions = ", ".join(f"{v.get('version')} ({v.get('date')})"
+                         for v in history.get("versions") or [] if v.get("version"))
+    if versions:
+        user += f"\narXiv versions: {versions}\n"
+    if history.get("comments"):
+        user += f"arXiv author comments: {history['comments']}\n"
+    if paper.get("source_kind") == "latex":
+        user += "(The paper text above was converted from the authors' LaTeX source, appendices included.)\n"
     if paper.get("paper_text_truncated"):
         user += (
             "\n(The paper text above was truncated. Mention this in the guide only if it "
@@ -353,20 +364,72 @@ def generate_preparation_section_content(paper: dict, title: str,
     return content.strip()
 
 
-def generate_preparation_closing(paper: dict, other_titles: list[str] | None = None) -> dict:
+DISCUSSION_TEXT_LIMIT = 40_000
+
+
+def format_discussion(discussion: dict | None, limit: int = DISCUSSION_TEXT_LIMIT) -> str:
+    """Reviews, author responses and meta-reviews as plain text for the closing task."""
+    if not discussion or not discussion.get("available"):
+        return ""
+    parts = []
+    for key, label in (("reviews", "Review"), ("author_responses", "Author response"),
+                       ("reviewer_comments", "Reviewer follow-up"),
+                       ("meta_reviews", "Meta-review")):
+        for note in discussion.get(key) or []:
+            parts.append(f"[{label} by {note.get('signature') or 'unknown'}]\n{note.get('text', '')}")
+    text = "\n\n".join(parts)
+    if len(text) > limit:
+        text = text[:limit] + "\n(Discussion truncated.)"
+    return text
+
+
+def has_rebuttals(discussion: dict | None) -> bool:
+    return bool(discussion and discussion.get("available") and discussion.get("author_responses"))
+
+
+def generate_claim_map(paper: dict) -> list[dict]:
+    """Ask for the claim–evidence map (``id``, ``claim``, ``artifact``, ``quote``,
+    ``location``, ``assumptions``). Shares the common prefix with every other task."""
+    user = _preparation_user_message(paper)
+    data = _chat_json(PREPARATION_CLAIMS_SYSTEM_PROMPT, user, temperature=0.1)
+    claims = questions.normalize_claims(data.get("claims"))
+    if not claims:
+        raise ValueError("LLM preparation response is missing claims.")
+    return claims[:12]
+
+
+def generate_preparation_closing(paper: dict, other_titles: list[str] | None = None,
+                                 claims: list[dict] | None = None,
+                                 discussion: dict | None = None) -> dict:
     """Write the fixed sections and the executive briefing in one request.
 
-    Returns ``questions``, ``take_away``, ``short_briefing`` and ``prerequisites``.
-    """
+    The claim map and the OpenReview discussion are appended after the task, so the
+    system prompt and paper text stay a shared prefix. Returns ``questions`` (a list of
+    raw question dicts, checked and rendered by :mod:`app.questions`), ``take_away``,
+    ``short_briefing`` and ``prerequisites``."""
     user = _preparation_user_message(paper)
     extra = ""
     if other_titles:
         extra = ("\n\nThe other sections of this guide are: "
                  f"{', '.join(other_titles)}. You may reference them, but do not repeat "
                  "their material.")
+    if claims:
+        compact = [{key: claim.get(key) for key in
+                    ("id", "claim", "artifact", "quote", "location", "assumptions")}
+                   for claim in claims]
+        extra += "\n\nClaim–evidence map (JSON):\n" + json.dumps(compact, ensure_ascii=False)
+    discussion_text = format_discussion(discussion)
+    if discussion_text:
+        extra += ("\n\nReviewer discussion from OpenReview"
+                  + (" (with author responses)" if has_rebuttals(discussion) else "")
+                  + ":\n\n" + discussion_text)
     data = _chat_json(PREPARATION_CLOSING_SYSTEM_PROMPT, user, temperature=0.2, extra=extra)
     result = {}
-    for key in ("questions", "take_away", "short_briefing"):
+    raw_questions = data.get("questions")
+    if not isinstance(raw_questions, list) or not any(isinstance(q, dict) for q in raw_questions):
+        raise ValueError("LLM preparation response is missing questions.")
+    result["questions"] = [q for q in raw_questions if isinstance(q, dict)]
+    for key in ("take_away", "short_briefing"):
         value = data.get(key)
         if not isinstance(value, str) or not value.strip():
             raise ValueError(f"LLM preparation response is missing {key}.")
@@ -376,7 +439,7 @@ def generate_preparation_closing(paper: dict, other_titles: list[str] | None = N
     return result
 
 
-def generate_preparation(paper: dict, on_section=None) -> dict:
+def generate_preparation(paper: dict, on_section=None, discussion: dict | None = None) -> dict:
     section_titles = generate_preparation_section_titles(paper)
     sections = []
     for title in section_titles:
@@ -385,14 +448,22 @@ def generate_preparation(paper: dict, on_section=None) -> dict:
         if on_section is not None:
             on_section(sections)
 
-    closing = generate_preparation_closing(paper, section_titles)
-    for title, key in zip(FIXED_SECTION_TITLES, ("questions", "take_away")):
-        sections.append({"title": title, "content": closing[key]})
-        if on_section is not None:
-            on_section(sections)
+    claims = generate_claim_map(paper)
+    source_text = paper.get("source_text") or paper.get("paper_text") or ""
+    questions.verify_claims(claims, questions.SourceIndex(source_text))
+    closing = generate_preparation_closing(paper, section_titles, claims, discussion)
+    finished = questions.finalize(closing["questions"], claims, source_text,
+                                  has_rebuttals(discussion))
+    sections.append({"title": FIXED_SECTION_TITLES[0], "content": finished["markdown"],
+                     "questions": finished["items"]})
+    sections.append({"title": FIXED_SECTION_TITLES[1], "content": closing["take_away"]})
+    if on_section is not None:
+        on_section(sections)
 
     return {
         "short_briefing": closing["short_briefing"],
         "prerequisites": closing["prerequisites"],
         "sections": sections,
+        "claims": claims,
+        "quote_verification": finished["verification"],
     }

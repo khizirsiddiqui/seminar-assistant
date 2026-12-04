@@ -1,5 +1,12 @@
 {% extends "base.html" %}
 {% block title %}Confirm {{ rows|length }} session{{ '' if rows|length == 1 else 's' }} · Seminar Assistant{% endblock %}
+{% block head %}
+<style>
+  /* Keep the selection count and the submit button in reach on long schedules. */
+  .confirm-bar { position: sticky; bottom: 0; z-index: 5; background: var(--paper); border-top: var(--border) solid var(--rule); padding: var(--s3) 0; margin-top: 0; }
+  .pick-who a { overflow-wrap: anywhere; }
+</style>
+{% endblock %}
 {% block content %}
 <ol class="stage-line" aria-label="Progress">
   <li class="done"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m5 12 5 5 9-10"/></svg>Parse</li>
@@ -59,9 +66,9 @@
         {% endfor %}
       </ul>
     </div>
-    <div class="row-actions">
+    <div class="row-actions confirm-bar">
       <button type="submit" id="generate-btn">Generate calendar (.ics)</button>
-      <span class="muted mono" id="selected-count" aria-live="polite"></span>
+      <span class="muted" id="selected-count" aria-live="polite"></span>
     </div>
   </div>
 </form>

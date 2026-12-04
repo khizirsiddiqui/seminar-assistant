@@ -1,19 +1,35 @@
 import difflib
+import gzip
 import html
+import io
 import logging
+import posixpath
 import re
+import tarfile
+import threading
 import time
 import xml.etree.ElementTree as ET
+from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
 
 import httpx
 
 from app.config import get_settings
-from app.document_parser import html_to_markdown, pdf_to_markdown
+from app.document_parser import flatten_latex, html_to_markdown, latex_to_markdown, pdf_to_markdown
 
 logger = logging.getLogger(__name__)
 
 ARXIV_API_URL = "https://export.arxiv.org/api/query"
+ARXIV_EPRINT_URL = "https://arxiv.org/e-print/{arxiv_id}"
+ARXIV_OAI_URL = "https://oaipmh.arxiv.org/oai"
 PDF_TEXT_LIMIT = 100_000
+# LaTeX keeps the appendices, which the PDF path cuts with the reference list.
+LATEX_TEXT_LIMIT = 200_000
+LATEX_MIN_CHARS = 2_000
+EPRINT_MAX_BYTES = 80 * 1024 * 1024
+_TEX_FILE_MAX_BYTES = 4 * 1024 * 1024
+_TEX_TOTAL_MAX_BYTES = 24 * 1024 * 1024
+_TEX_MAX_MEMBERS = 20_000
 
 _REFERENCES_HEADING_RE = re.compile(
     r"^[ \t]*(?:#{1,6}[ \t]*)?(?:\*{1,2})?(?:\d+\.?[ \t]+)?(?:references|bibliography)(?:\*{1,2})?[ \t]*:?[ \t]*$",
@@ -32,7 +48,16 @@ def _strip_references(text: str) -> str:
     return text[:cut].rstrip() if cut is not None else text
 _ARXIV_MAX_RETRIES = 4
 _ARXIV_DEFAULT_BACKOFF_SECONDS = 1.0
+# arXiv throttles per client and answers 429 without Retry-After; a short backoff
+# retries inside the throttle window and only extends it.
+_ARXIV_RATE_LIMIT_BACKOFF_SECONDS = 5.0
 _ARXIV_MAX_BACKOFF_SECONDS = 30.0
+# arXiv's API terms: at most one request every three seconds. Shared by every thread
+# (concurrent guides, retries) in the process.
+ARXIV_API_MIN_INTERVAL_SECONDS = 3.0
+_ARXIV_API_HOSTS = ("export.arxiv.org",)
+_api_pacer_lock = threading.Lock()
+_api_last_request = 0.0
 _ARXIV_API_HEADERS = {"User-Agent": "seminar-assistant/1.0"}
 _BROWSER_HEADERS = {
     "User-Agent": ("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
@@ -231,10 +256,23 @@ def _retry_delay_seconds(response, attempt: int) -> float:
                     return min(seconds, _ARXIV_MAX_BACKOFF_SECONDS)
             except (TypeError, ValueError):
                 pass
-    return min(
-        _ARXIV_DEFAULT_BACKOFF_SECONDS * (2 ** attempt),
-        _ARXIV_MAX_BACKOFF_SECONDS,
-    )
+    base = (_ARXIV_RATE_LIMIT_BACKOFF_SECONDS
+            if getattr(response, "status_code", None) == 429
+            else _ARXIV_DEFAULT_BACKOFF_SECONDS)
+    return min(base * (2 ** attempt), _ARXIV_MAX_BACKOFF_SECONDS)
+
+
+def _pace_api(url: str) -> None:
+    """Space requests to arXiv's query API at least ``ARXIV_API_MIN_INTERVAL_SECONDS``
+    apart across the whole process. Other hosts (OAI-PMH, e-prints, PDFs) are not paced."""
+    global _api_last_request
+    if not any(host in url for host in _ARXIV_API_HOSTS):
+        return
+    with _api_pacer_lock:
+        wait = _api_last_request + ARXIV_API_MIN_INTERVAL_SECONDS - time.monotonic()
+        if wait > 0:
+            time.sleep(wait)
+        _api_last_request = time.monotonic()
 
 
 def _get_with_retry(client, url: str, **kwargs):
@@ -247,6 +285,7 @@ def _get_with_retry(client, url: str, **kwargs):
     response = None
     last_exc: Exception | None = None
     for attempt in range(_ARXIV_MAX_RETRIES + 1):
+        _pace_api(url)
         try:
             response = client.get(url, **kwargs)
         except httpx.TransportError as exc:
@@ -335,6 +374,18 @@ def _parse_entry(entry: ET.Element) -> dict:
     }
 
 
+def _paper_by_identifier(paper_id: str) -> dict | None:
+    """Resolve an arXiv ID through OAI-PMH. Its host is separate from the query API,
+    which throttles hard (429 without Retry-After) and sometimes hangs, so ID lookups
+    only fall back to the query API when OAI has no record or fails."""
+    try:
+        return _paper_from_oai(paper_id)
+    except Exception:
+        logger.warning("arXiv OAI lookup failed for %s; trying the query API", paper_id,
+                       exc_info=True)
+        return None
+
+
 def find_paper(query: str, title: str = "", presenter: str = "") -> dict | None:
     query = (query or "").strip()
     s = get_settings()
@@ -343,6 +394,9 @@ def find_paper(query: str, title: str = "", presenter: str = "") -> dict | None:
     is_identifier = paper_id is not None
 
     if is_identifier:
+        paper = _paper_by_identifier(paper_id)
+        if paper is not None:
+            return paper
         params["id_list"] = paper_id
     else:
         if not title.strip():
@@ -360,6 +414,9 @@ def find_paper(query: str, title: str = "", presenter: str = "") -> dict | None:
         raise RuntimeError("Could not reach the arXiv API.") from exc
 
     if response.status_code < 200 or response.status_code >= 300:
+        if response.status_code == 429:
+            raise RuntimeError("arXiv is rate-limiting requests right now (HTTP 429). "
+                               "Wait a minute and try again, or paste the arXiv ID.")
         raise RuntimeError(f"arXiv request failed: HTTP {response.status_code}")
 
     try:
@@ -409,7 +466,7 @@ def _looks_like_html(body: bytes, content_type: str) -> bool:
     return body.lstrip().startswith(b"<")
 
 
-def extract_paper(paper: dict) -> dict:
+def _extract_pdf_or_html(paper: dict) -> dict:
     pdf_url = paper.get("pdf_url")
     if not pdf_url:
         raise RuntimeError("arXiv paper is missing a PDF URL.")
@@ -464,6 +521,411 @@ def extract_paper(paper: dict) -> dict:
     result = dict(paper)
     result["paper_text"] = paper_text
     result["paper_text_truncated"] = len(text) > PDF_TEXT_LIMIT
+    result["source_text"] = text
+    result["source_kind"] = "html" if html_metadata is not None else "pdf"
     if html_metadata:
         result["html_metadata"] = html_metadata
     return result
+
+
+# --- arXiv LaTeX e-print and version history ---------------------------------
+
+
+def _bare_arxiv_id(arxiv_id: str) -> str:
+    return re.sub(r"v\d+$", "", (arxiv_id or "").strip())
+
+
+def _download_capped(url: str, max_bytes: int, headers: dict | None = None) -> bytes:
+    s = get_settings()
+    with httpx.Client(timeout=s.arxiv_timeout_seconds, headers=headers or _ARXIV_API_HEADERS,
+                      follow_redirects=True) as client:
+        with client.stream("GET", url) as response:
+            if response.status_code < 200 or response.status_code >= 300:
+                raise RuntimeError(f"HTTP {response.status_code} for {url}")
+            chunks = []
+            total = 0
+            for chunk in response.iter_bytes():
+                total += len(chunk)
+                if total > max_bytes:
+                    raise RuntimeError(f"{url} is larger than {max_bytes} bytes.")
+                chunks.append(chunk)
+    return b"".join(chunks)
+
+
+def tex_files_from_eprint(data: bytes) -> dict[str, str]:
+    """Read the ``.tex`` files of an e-print in memory (nothing touches the disk).
+
+    An e-print is a gzipped tar of the sources, a single gzipped ``.tex`` file, or a
+    PDF when the authors uploaded no source; the last yields no files. Member sizes,
+    counts and total bytes are capped because the archive is untrusted."""
+    files: dict[str, str] = {}
+    try:
+        with tarfile.open(fileobj=io.BytesIO(data), mode="r:*") as archive:
+            total = 0
+            for count, member in enumerate(archive):
+                if count >= _TEX_MAX_MEMBERS:
+                    break
+                if not member.isfile() or not member.name.lower().endswith(".tex"):
+                    continue
+                if member.size > _TEX_FILE_MAX_BYTES or total + member.size > _TEX_TOTAL_MAX_BYTES:
+                    continue
+                handle = archive.extractfile(member)
+                if handle is None:
+                    continue
+                total += member.size
+                name = posixpath.normpath(member.name.lstrip("/"))
+                files[name] = handle.read().decode("utf-8", errors="replace")
+        return files
+    except tarfile.TarError:
+        pass
+    try:
+        with gzip.GzipFile(fileobj=io.BytesIO(data)) as handle:
+            raw = handle.read(_TEX_FILE_MAX_BYTES + 1)
+    except (OSError, EOFError):
+        raw = data
+    if raw.startswith(b"%PDF") or len(raw) > _TEX_FILE_MAX_BYTES:
+        return {}
+    text = raw.decode("utf-8", errors="replace")
+    if "\\documentclass" in text:
+        return {"main.tex": text}
+    return {}
+
+
+def fetch_latex_source(arxiv_id: str) -> str | None:
+    """Download an arXiv e-print and return its flattened LaTeX, or ``None`` when the
+    paper has no usable LaTeX source."""
+    url = ARXIV_EPRINT_URL.format(arxiv_id=arxiv_id.strip())
+    data = _download_capped(url, EPRINT_MAX_BYTES)
+    return flatten_latex(tex_files_from_eprint(data))
+
+
+def _oai_text(element: ET.Element | None, name: str) -> str:
+    node = _find(element, name)
+    return " ".join((node.text or "").split()) if node is not None else ""
+
+
+def _fetch_oai_record(arxiv_id: str) -> ET.Element | None:
+    """The OAI-PMH ``arXivRaw`` record, served by a different host than the query API
+    (which throttles hard), so it also backs up identifier lookups."""
+    s = get_settings()
+    params = {"verb": "GetRecord", "metadataPrefix": "arXivRaw",
+              "identifier": f"oai:arXiv.org:{_bare_arxiv_id(arxiv_id)}"}
+    with httpx.Client(timeout=s.arxiv_timeout_seconds, headers=_ARXIV_API_HEADERS,
+                      follow_redirects=True) as client:
+        response = _get_with_retry(client, ARXIV_OAI_URL, params=params)
+    if response.status_code < 200 or response.status_code >= 300:
+        raise RuntimeError(f"arXiv OAI request failed: HTTP {response.status_code}")
+    root = ET.fromstring(response.content)
+    return next((el for el in root.iter() if _local_tag(el.tag) == "arXivRaw"), None)
+
+
+_TEX_ACCENTS = {"'": "\u0301", "`": "\u0300", '"': "\u0308", "^": "\u0302", "~": "\u0303",
+                "c": "\u0327", "v": "\u030c", "=": "\u0304", ".": "\u0307", "u": "\u0306",
+                "H": "\u030b", "r": "\u030a"}
+
+
+def _detex_name(value: str) -> str:
+    """``Timoth\\'ee`` -> ``Timothée`` for the accent commands arXiv metadata uses."""
+    import unicodedata
+
+    value = re.sub(r"\\(['`\"^~=.]|[cvuHr](?=[{ ]))\s*\{?([A-Za-z])\}?",
+                   lambda m: m.group(2) + _TEX_ACCENTS[m.group(1)], value)
+    value = re.sub(r"\\[A-Za-z]+\s*", "", value).replace("{", "").replace("}", "")
+    return unicodedata.normalize("NFC", " ".join(value.split()))
+
+
+def _paper_from_oai(arxiv_id: str) -> dict | None:
+    record = _fetch_oai_record(arxiv_id)
+    if record is None:
+        return None
+    versions = [node.get("version", "") for node in _findall(record, "version")]
+    first_date = _oai_text(_find(record, "version"), "date") if versions else ""
+    try:
+        published = parsedate_to_datetime(first_date).date().isoformat()
+    except (TypeError, ValueError):
+        published = ""
+    authors = [_detex_name(name) for name in
+               re.split(r",\s*|\s+and\s+", _oai_text(record, "authors")) if name.strip()]
+    pdf_id = arxiv_id.strip()
+    return {
+        "arxiv_id": pdf_id,
+        "url": f"https://arxiv.org/abs/{pdf_id}",
+        "pdf_url": f"https://arxiv.org/pdf/{pdf_id}",
+        "title": _detex_name(_oai_text(record, "title")),
+        "abstract": " ".join((_find(record, "abstract").text or "").split())
+                    if _find(record, "abstract") is not None else "",
+        "authors": authors,
+        "published": published,
+        "categories": _oai_text(record, "categories").split(),
+    }
+
+
+def fetch_versions(arxiv_id: str) -> dict:
+    """Version history from arXiv's OAI-PMH ``arXivRaw`` record.
+
+    Returns ``{"versions": [{"version", "date", "size"}], "comments", "journal_ref"}``.
+    The author comments often name the venue or link the OpenReview forum."""
+    record = _fetch_oai_record(arxiv_id)
+    if record is None:
+        return {"versions": [], "comments": "", "journal_ref": ""}
+    versions = []
+    for node in _findall(record, "version"):
+        raw_date = _oai_text(node, "date")
+        try:
+            date = parsedate_to_datetime(raw_date).date().isoformat()
+        except (TypeError, ValueError):
+            date = raw_date
+        versions.append({"version": node.get("version", ""), "date": date,
+                         "size": _oai_text(node, "size")})
+    return {"versions": versions, "comments": _oai_text(record, "comments"),
+            "journal_ref": _oai_text(record, "journal-ref")}
+
+
+def extract_paper(paper: dict) -> dict:
+    """Fetch the paper's text. For arXiv papers the LaTeX e-print comes first (it keeps
+    the appendices and has exact wording); the PDF is the fallback. The result carries
+    ``paper_text`` (what the model reads, capped), ``source_text`` (the full text that
+    quotes are verified against), ``source_kind`` and, for arXiv, ``versions``."""
+    arxiv_id = (paper.get("arxiv_id") or "").strip()
+    result = None
+    if arxiv_id:
+        latex = None
+        try:
+            latex = fetch_latex_source(arxiv_id)
+        except Exception:
+            logger.warning("arXiv e-print for %s unavailable; using the PDF", arxiv_id,
+                           exc_info=True)
+        text = latex_to_markdown(latex) if latex else ""
+        if len(text) >= LATEX_MIN_CHARS:
+            result = dict(paper)
+            result["paper_text"] = text[:LATEX_TEXT_LIMIT]
+            result["paper_text_truncated"] = len(text) > LATEX_TEXT_LIMIT
+            result["source_text"] = text
+            result["source_kind"] = "latex"
+            result["latex_source"] = latex
+        elif latex:
+            logger.warning("arXiv e-print for %s gave too little text; using the PDF", arxiv_id)
+    if result is None:
+        result = _extract_pdf_or_html(paper)
+    if arxiv_id:
+        try:
+            result["versions"] = fetch_versions(arxiv_id)
+        except Exception:
+            logger.warning("Could not fetch arXiv versions for %s", arxiv_id, exc_info=True)
+            result["versions"] = {"versions": [], "comments": "", "journal_ref": ""}
+    return result
+
+
+# --- OpenReview reviews and rebuttals ------------------------------------------
+
+OPENREVIEW_API_V2 = "https://api2.openreview.net"
+OPENREVIEW_API_V1 = "https://api.openreview.net"
+OPENREVIEW_TITLE_MIN_SCORE = 90.0
+_OPENREVIEW_FORUM_RE = re.compile(
+    r"openreview\.net/(?:forum|pdf)\?(?:[^\s#\"'<>]*?&)?id=([A-Za-z0-9_-]+)")
+_OPENREVIEW_SKIP_FIELDS = {"code_of_conduct", "flag_for_ethics_review", "first_time_reviewer",
+                           "details_of_ethics_concerns", "title", "pdf", "supplementary_material",
+                           "license", "venue", "venueid", "_bibtex", "paperhash"}
+_openreview_token: str | None = None
+_openreview_token_guard = threading.Lock()
+
+
+class OpenReviewUnavailable(RuntimeError):
+    """OpenReview refused the request (login required or a challenge); user-facing."""
+
+
+def openreview_forum_id(*texts: str) -> str | None:
+    for text in texts:
+        match = _OPENREVIEW_FORUM_RE.search(text or "")
+        if match:
+            return match.group(1)
+    return None
+
+
+def _openreview_headers() -> dict:
+    """Bearer token from ``OPENREVIEW_TOKEN``, or one obtained by logging in with
+    ``OPENREVIEW_USERNAME``/``OPENREVIEW_PASSWORD`` (cached for the process)."""
+    global _openreview_token
+    s = get_settings()
+    headers = dict(_ARXIV_API_HEADERS)
+    headers["Accept"] = "application/json"
+    token = s.openreview_token.strip()
+    if not token and s.openreview_username and s.openreview_password:
+        with _openreview_token_guard:
+            if _openreview_token is None:
+                with httpx.Client(timeout=s.arxiv_timeout_seconds, headers=headers) as client:
+                    response = client.post(f"{OPENREVIEW_API_V2}/login",
+                                           json={"id": s.openreview_username,
+                                                 "password": s.openreview_password})
+                if response.status_code != 200:
+                    raise OpenReviewUnavailable(
+                        f"OpenReview login failed (HTTP {response.status_code}).")
+                _openreview_token = response.json().get("token") or ""
+            token = _openreview_token
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
+    return headers
+
+
+def _openreview_get(base: str, path: str, params: dict) -> dict:
+    s = get_settings()
+    with httpx.Client(timeout=s.arxiv_timeout_seconds, headers=_openreview_headers()) as client:
+        response = _get_with_retry(client, f"{base}{path}", params=params)
+    if response.status_code == 403:
+        try:
+            name = response.json().get("name", "")
+        except ValueError:
+            name = ""
+        if name == "ChallengeRequiredError":
+            raise OpenReviewUnavailable(
+                "OpenReview requires a verified client for this request; set OPENREVIEW_TOKEN "
+                "(or OPENREVIEW_USERNAME and OPENREVIEW_PASSWORD) to fetch reviews.")
+        raise OpenReviewUnavailable("OpenReview denied access to this forum (HTTP 403).")
+    if response.status_code == 404:
+        return {}
+    if response.status_code < 200 or response.status_code >= 300:
+        raise RuntimeError(f"OpenReview request failed: HTTP {response.status_code}")
+    return response.json()
+
+
+def _or_value(value):
+    """API v2 wraps every content field as ``{"value": ...}``; v1 does not."""
+    if isinstance(value, dict) and "value" in value:
+        return value["value"]
+    return value
+
+
+def _or_invitations(note: dict) -> list[str]:
+    invitations = list(note.get("invitations") or [])
+    if note.get("invitation"):
+        invitations.append(note["invitation"])
+    return invitations
+
+
+def _is_submission(note: dict) -> bool:
+    invitations = _or_invitations(note)
+    if any(inv.startswith(("DBLP.org", "OpenReview.net/Public_Article")) for inv in invitations):
+        return False
+    return any(re.search(r"/-/(?:Blind_)?Submission$", inv) for inv in invitations)
+
+
+def find_openreview_forum(title: str) -> list[dict]:
+    """Venue submissions whose title matches ``title``, newest first (API v2, then v1).
+
+    DBLP mirror records and reproducibility studies with a longer title are excluded."""
+    title = (title or "").strip()
+    if not title:
+        return []
+    params = {"term": title, "type": "terms", "content": "title", "source": "forum",
+              "limit": 20}
+    for base in (OPENREVIEW_API_V2, OPENREVIEW_API_V1):
+        notes = _openreview_get(base, "/notes/search", params).get("notes") or []
+        matches = []
+        for note in notes:
+            note_title = _or_value((note.get("content") or {}).get("title")) or ""
+            if not _is_submission(note) or not isinstance(note_title, str):
+                continue
+            if _title_score(note_title, title) < OPENREVIEW_TITLE_MIN_SCORE:
+                continue
+            matches.append({"forum_id": note.get("forum") or note.get("id"), "api": base,
+                            "title": note_title,
+                            "venue": _or_value((note.get("content") or {}).get("venue")) or "",
+                            "cdate": note.get("cdate") or note.get("tcdate") or 0})
+        if matches:
+            return sorted(matches, key=lambda m: m["cdate"], reverse=True)
+    return []
+
+
+def _note_text(content: dict) -> str:
+    parts = []
+    for key, raw in content.items():
+        if key in _OPENREVIEW_SKIP_FIELDS:
+            continue
+        value = _or_value(raw)
+        if isinstance(value, (int, float)):
+            value = str(value)
+        if not isinstance(value, str) or not value.strip():
+            continue
+        parts.append(f"{key.replace('_', ' ').capitalize()}: {value.strip()}")
+    return "\n\n".join(parts)
+
+
+def _note_kind(note: dict) -> str:
+    invitations = " ".join(_or_invitations(note))
+    signatures = " ".join(note.get("signatures") or [])
+    if re.search(r"/-/Meta_Review\b", invitations):
+        return "meta_reviews"
+    if re.search(r"/-/Decision\b", invitations):
+        return "decisions"
+    if re.search(r"/-/(?:Official_)?Review\b", invitations):
+        return "reviews"
+    if re.search(r"/Authors$", signatures) or re.search(r"/Authors\s", signatures):
+        return "author_responses"
+    if re.search(r"Reviewer", signatures):
+        return "reviewer_comments"
+    return "comments"
+
+
+def fetch_openreview_discussion(forum_id: str, api: str = OPENREVIEW_API_V2) -> dict:
+    """All public notes of a forum, grouped into reviews, author responses (rebuttals),
+    reviewer follow-ups, meta-reviews, decisions and other comments."""
+    notes = []
+    for base in (api, OPENREVIEW_API_V1 if api == OPENREVIEW_API_V2 else OPENREVIEW_API_V2):
+        notes = _openreview_get(base, "/notes", {"forum": forum_id, "limit": 1000}).get("notes") or []
+        if notes:
+            api = base
+            break
+    discussion = {
+        "forum_id": forum_id,
+        "url": f"https://openreview.net/forum?id={forum_id}",
+        "api": api,
+        "available": True,
+        "venue": "",
+        "reviews": [], "author_responses": [], "reviewer_comments": [],
+        "meta_reviews": [], "decisions": [], "comments": [],
+        "fetched_at": datetime.now(timezone.utc).isoformat(),
+    }
+    for note in sorted(notes, key=lambda n: n.get("cdate") or n.get("tcdate") or 0):
+        content = note.get("content") or {}
+        if note.get("id") == forum_id:
+            discussion["venue"] = _or_value(content.get("venue")) or ""
+            continue
+        text = _note_text(content)
+        if not text:
+            continue
+        signature = ((note.get("signatures") or [""])[0]).rsplit("/", 1)[-1]
+        discussion[_note_kind(note)].append({
+            "id": note.get("id", ""), "replyto": note.get("replyto", ""),
+            "signature": signature, "text": text,
+        })
+    return discussion
+
+
+def fetch_openreview(paper: dict, query: str = "") -> dict | None:
+    """Find the paper's OpenReview forum and fetch its discussion.
+
+    The forum comes from an OpenReview link in the query, paper URL or arXiv comments,
+    otherwise from a title search. Returns ``None`` when the paper has no forum, and a
+    record with ``available: False`` and a ``reason`` when the forum exists but its
+    reviews cannot be read (for example without credentials)."""
+    comments = ((paper.get("versions") or {}).get("comments") or "")
+    forum_id = openreview_forum_id(query, paper.get("url", ""), paper.get("pdf_url", ""),
+                                   comments)
+    candidates = ([{"forum_id": forum_id, "api": OPENREVIEW_API_V2}] if forum_id
+                  else find_openreview_forum(paper.get("title", ""))[:3])
+    if not candidates:
+        return None
+    last = None
+    for candidate in candidates:
+        try:
+            discussion = fetch_openreview_discussion(candidate["forum_id"], candidate["api"])
+        except OpenReviewUnavailable as exc:
+            return {"forum_id": candidate["forum_id"],
+                    "url": f"https://openreview.net/forum?id={candidate['forum_id']}",
+                    "available": False, "reason": str(exc)}
+        if candidate.get("venue") and not discussion["venue"]:
+            discussion["venue"] = candidate["venue"]
+        if discussion["reviews"]:
+            return discussion
+        last = last or discussion
+    return last

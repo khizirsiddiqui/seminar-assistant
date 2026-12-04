@@ -25,6 +25,11 @@ class Settings(BaseSettings):
     llm_api_key: str = ""
     llm_model: str = "gpt-4o-mini"
     arxiv_timeout_seconds: int = 20
+    # OpenReview access for reviews and rebuttals. Environment only (not on the settings
+    # page): an API token, or a username and password exchanged for one at login.
+    openreview_token: str = ""
+    openreview_username: str = ""
+    openreview_password: str = ""
 
     @classmethod
     def settings_customise_sources(
